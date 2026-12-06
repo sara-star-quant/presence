@@ -6,7 +6,7 @@ The bar to add an item here is: someone asked, the maintainer thought about it, 
 
 ## Road to v1.0
 
-**Status**: far from it. 0.x continues (now at 0.16, then a release candidate) until the gaps in [v1-readiness.md](v1-readiness.md) are closed or explicitly accepted. 1.0 is a stability promise, not a milestone counter.
+**Status**: far from it. 0.x continues (now at 0.17, then a release candidate) until the gaps in [v1-readiness.md](v1-readiness.md) are closed or explicitly accepted. 1.0 is a stability promise, not a milestone counter.
 
 The code-level pieces are in place: the contract is frozen and enforced by `tests/test_contract.py` ([contract.md](contract.md)), the Zero-Trust gates fail closed, coverage gates at 80%, and each threat names a pinning test. What is missing is mostly outside the code: real-world validation, a host compatibility matrix, platform and artifact coverage, upgrade-path tests, an external security look, and a second maintainer. See [v1-readiness.md](v1-readiness.md) for the evidence and exit criteria per gap.
 
