@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.17.0
+
+The macOS data key no longer shows up in process listings.
+
+If you use [zerotrust](docs/zerotrust.md) on macOS, nothing needs configuring: the next time the data key is created or rotated it is handed to the keychain on stdin instead of on the command line, on every install and not only with the native extension.
+
+- Fixed: `security add-generic-password -w <key>` made the key visible in `ps` for the length of that call; `security -i` takes it on stdin, and the write is confirmed by reading the key back.
+- New: a test fails when the README test count no longer matches what pytest collects.
+
 ## v0.16.1
 
 The optional daemon no longer drops a gate decision.
