@@ -93,18 +93,18 @@ def _macos_set_key(key: bytes) -> bool:
          "-a", KEYCHAIN_ACCOUNT, "-s", KEYCHAIN_SERVICE],
         capture_output=True, timeout=5,
     )
+    # `security -i` reads the command from stdin, so the hex key never appears in argv (`ps`).
+    # It can exit 0 after rejecting a command, so the read-back decides success.
+    command = (f"add-generic-password -a {KEYCHAIN_ACCOUNT} -s {KEYCHAIN_SERVICE} -w {key.hex()} "
+               "-D presence-data-key -j 'presence: AES-GCM data key for at-rest encryption'\n")
     try:
-        result = subprocess.run(  # noqa: PLW1510  we check returncode ourselves
-            ["security", "add-generic-password",
-             "-a", KEYCHAIN_ACCOUNT, "-s", KEYCHAIN_SERVICE,
-             "-w", key.hex(),
-             "-D", "presence-data-key",
-             "-j", "presence: AES-GCM data key for at-rest encryption"],
+        subprocess.run(  # noqa: PLW1510  the read-back below is the check
+            ["security", "-i"], input=command,
             capture_output=True, text=True, timeout=5,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError):
         return False
-    return result.returncode == 0
+    return _macos_get_key() == key
 
 
 def _macos_delete_key() -> bool:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import secrets
+import subprocess
 
 import crypto
 import pytest
@@ -74,3 +75,31 @@ def test_is_available_consistent_with_backend():
     # cryptography is a dev-dep for tests, so it's importable.
     has_backend = crypto.keychain_backend() is not None
     assert crypto.is_available() == has_backend
+
+
+def _record_security(monkeypatch, stored):
+    """Replace subprocess.run in crypto; return the list of (args, input) calls."""
+    calls = []
+
+    def fake(args, *a, **kw):
+        calls.append((list(args), kw.get("input")))
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(crypto.subprocess, "run", fake)
+    monkeypatch.setattr(crypto, "_macos_get_key", lambda: stored[0])
+    return calls
+
+
+def test_macos_set_key_keeps_the_key_out_of_argv(key, monkeypatch):
+    """`ps` shows argv, so the hex key must travel on stdin of `security -i`."""
+    calls = _record_security(monkeypatch, [key])
+    assert crypto._macos_set_key(key) is True
+    assert calls, "no subprocess call recorded"
+    assert all(key.hex() not in " ".join(args) for args, _ in calls)
+    assert any(key.hex() in (stdin or "") for _, stdin in calls)
+
+
+def test_macos_set_key_fails_when_the_key_does_not_read_back(key, monkeypatch):
+    """`security -i` can exit 0 after a rejected command, so the read-back is the proof."""
+    _record_security(monkeypatch, [None])
+    assert crypto._macos_set_key(key) is False
