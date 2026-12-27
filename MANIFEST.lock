@@ -49,7 +49,7 @@
     "lib/testinfra.py": "9b82f154f47556501477c8a00ec250dbc41e150a7128a562aa343c67ce166382",
     "lib/unlock.py": "b51f0cd97695a4a67adb2194b660c1604245c2af1c1cc2b9de6fc7516c11259f",
     "lib/update_check.py": "0c57d01efb6a58be672f4bdcbfc8ef971ccceb70c22d3ab71f51e3cba3436d3f",
-    "lib/verify.py": "2531d93a6ddc9b1007a071cb660380237d30caef5c402e8dc13a8729b64bcee0",
+    "lib/verify.py": "d99a6d47c0566a7d04b757e8999447e2470851e66f09f7e652cf0beff3e82b07",
     "lib/warnings_log.py": "d75179dfd72cc53f6a0d6f274e2c84f500545ed931ce5a4478d884e445933086",
     "lib/worktree.py": "62b516e53309d6efc79c1e6e7bdb07011b6223b0ab1bc42805375bb9400e203e",
     "presets/_schema.json": "116378c43979099e8231fccc9759577d01050012395ba564467d89d914dff89d",
