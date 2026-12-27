@@ -21,6 +21,7 @@ _FILES = (
     "pytest.ini", "conftest.py", "tsconfig.json", "go.mod", "Cargo.toml", ".rspec", "phpunit.xml", "phpunit.xml.dist",
     "mix.exs", "Rakefile", "jest.config.js", "jest.config.ts", "jest.config.mjs", "jest.config.cjs",
     "vitest.config.js", "vitest.config.ts", "vitest.config.mjs",
+    "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew",
 )
 _TEST_DIRS = ("tests", "test", "spec", "__tests__")
 _JS_RUNNERS = ("jest", "vitest", "mocha")
