@@ -134,7 +134,14 @@ _TEST_PATTERNS = [
     re.compile(r"\bginkgo\b", re.IGNORECASE),
     re.compile(r"\bnpx\s+(?:jest|vitest|mocha)\b", re.IGNORECASE),
 ]
+# Gradle task names are case-sensitive (test, jvmTest, testDebugUnitTest). A run that cannot have executed the tests
+# (a dry run, `-x test`) never matches.
+_GRADLE_SKIPS_TESTS = r"(?!.*\s(?:-m|--dry-run)(?:\s|$))(?!.*\s(?:-x|--exclude-task)[\s=]*\S*[Tt]est)"
+_GRADLE_PATH = r"(?:\S+\s+)*?(?::?[\w.-]+:)*"
+_TEST_PATTERNS.append(re.compile(
+    r"gradlew?\s" + _GRADLE_SKIPS_TESTS + _GRADLE_PATH + r"(?:test|check|allTests|\w*Test|test\w*UnitTest)(?:\s|$)"))
 _BUILD_PATTERNS = [
+    re.compile(r"gradlew?\s" + _GRADLE_SKIPS_TESTS + _GRADLE_PATH + r"build(?:\s|$)"),
     re.compile(r"\bnpm\s+run\s+build\b", re.IGNORECASE),
     re.compile(r"\byarn\s+build\b", re.IGNORECASE),
     re.compile(r"\bpnpm\s+(?:run\s+)?build\b", re.IGNORECASE),
@@ -278,7 +285,13 @@ _TAIL_BYTES = 8192
 _PYTEST = re.compile(r"(?m)^[= ]*(\d+ [a-z]+(?:, \d+ [a-z]+)*) in [\d.]+s")
 _CARGO = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed")
 _JEST = re.compile(r"(?m)^[ \t]*Tests:?[ \t]+(.*)$")
-_SUMMARY_TOOLS = {"pytest": "pytest", "cargo": "cargo", "go": "go", "jest": "jest", "vitest": "jest"}
+_SUMMARY_TOOLS = {"pytest": "pytest", "cargo": "cargo", "go": "go", "jest": "jest", "vitest": "jest",
+                  "gradle": "gradle", "gradlew": "gradle"}
+_GRADLE_TEST_TASK = re.compile(
+    r"(?m)^> Task (?::[\w.-]+)*:(?:test|allTests|\w*Test|test\w*UnitTest)"
+    r"(?: (?P<state>UP-TO-DATE|NO-SOURCE|SKIPPED|FROM-CACHE|FAILED))?[ \t]*$")
+_GRADLE_REUSED = {"UP-TO-DATE", "NO-SOURCE", "SKIPPED", "FROM-CACHE"}
+_GRADLE_READ = 1_000_000
 
 
 # A run that exits 0 without running a test is not evidence: go test with no test files, cargo test with zero
@@ -292,7 +305,16 @@ _SOMETHING_RAN = re.compile(
     r"|test result: ok\. [1-9]\d* passed")
 
 
+def _gradle_tests(output: str) -> list[str | None]:
+    """The state of each Gradle test task line (None: it executed). Gradle prints no test count on a pass, so the
+    task line is the evidence: UP-TO-DATE, FROM-CACHE, SKIPPED and NO-SOURCE mean no test executed in this run."""
+    return [m.group("state") for m in _GRADLE_TEST_TASK.finditer(output[-_GRADLE_READ:])]
+
+
 def _nothing_ran(output: str) -> bool:
+    tasks = _gradle_tests(output)
+    if tasks and all(state in _GRADLE_REUSED for state in tasks):
+        return True
     tail = output[-_TAIL_BYTES:]
     return bool(_NOTHING_RAN.search(tail)) and not _SOMETHING_RAN.search(tail)
 
@@ -318,6 +340,11 @@ def _summary_verdict(output: str, start: list[str]) -> str | None:
         if any(ln.startswith(("FAIL", "--- FAIL")) for ln in lines):
             return "fail"
         return "pass" if any(ln.startswith("ok") for ln in lines) else None
+    if tool == "gradle":
+        if "BUILD FAILED" in tail:
+            return "fail"
+        executed = any(state in (None, "FAILED") for state in _gradle_tests(output))
+        return "pass" if executed and "BUILD SUCCESSFUL" in tail else None
     if tool == "jest":
         found = _JEST.findall(tail)
         if not found:

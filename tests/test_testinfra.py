@@ -33,6 +33,11 @@ POSITIVE = [
     ("mix.exs", ""),
     ("Rakefile", ""),
     ("Makefile", "build:\n\tcc x.c\n"),
+    ("build.gradle", ""),
+    ("build.gradle.kts", ""),
+    ("settings.gradle.kts", ""),
+    ("gradlew", ""),
+    ("app/build.gradle.kts", ""),
     ("web/package.json", json.dumps({"scripts": {"test": "vitest run"}})),
 ]
 
@@ -49,7 +54,6 @@ NEGATIVE = [
     [("package.json", json.dumps({"scripts": {"test": 'echo "Error: no test specified" && exit 1'}}))],
     [("package.json", json.dumps({"name": "x"}))],
     [("Makefile", "clean:\n\trm -f x\n")],
-    [("build.gradle", ""), ("gradlew", "")],  # a runner presence does not recognise cannot produce evidence
     [("node_modules/pkg/package.json", json.dumps({"scripts": {"test": "jest"}}))],
     [(".git/hooks/pytest.ini", "")],
     [("docs/notes.md", "tests are discussed here\n"), ("src/main.c", "int main(){}\n")],
