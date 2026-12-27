@@ -134,14 +134,13 @@ _TEST_PATTERNS = [
     re.compile(r"\bginkgo\b", re.IGNORECASE),
     re.compile(r"\bnpx\s+(?:jest|vitest|mocha)\b", re.IGNORECASE),
 ]
-# Gradle task names are case-sensitive (test, jvmTest, testDebugUnitTest). A run that cannot have executed the tests
-# (a dry run, `-x test`) never matches.
-_GRADLE_SKIPS_TESTS = r"(?!.*\s(?:-m|--dry-run)(?:\s|$))(?!.*\s(?:-x|--exclude-task)[\s=]*\S*[Tt]est)"
+# Gradle task names are case-sensitive (test, jvmTest, testDebugUnitTest). The patterns see only the task names
+# (_gradle_tasks), so an option value (`-p test`, `help --task test`) is never taken for a task.
 _GRADLE_PATH = r"(?:\S+\s+)*?(?::?[\w.-]+:)*"
 _TEST_PATTERNS.append(re.compile(
-    r"gradlew?\s" + _GRADLE_SKIPS_TESTS + _GRADLE_PATH + r"(?:test|check|allTests|\w*Test|test\w*UnitTest)(?:\s|$)"))
+    r"gradlew?\s" + _GRADLE_PATH + r"(?:test|check|allTests|\w*Test|test\w*UnitTest)(?:\s|$)"))
 _BUILD_PATTERNS = [
-    re.compile(r"gradlew?\s" + _GRADLE_SKIPS_TESTS + _GRADLE_PATH + r"build(?:\s|$)"),
+    re.compile(r"gradlew?\s" + _GRADLE_PATH + r"build(?:\s|$)"),
     re.compile(r"\bnpm\s+run\s+build\b", re.IGNORECASE),
     re.compile(r"\byarn\s+build\b", re.IGNORECASE),
     re.compile(r"\bpnpm\s+(?:run\s+)?build\b", re.IGNORECASE),
@@ -158,6 +157,49 @@ _SEPARATORS = {";", "&&", "||", "|", "&"}
 _WRAPPERS = {"time", "env", "nice", "nohup", "command", "npx", "bunx"}
 _RUN_WRAPPERS = {"uv", "poetry", "pipenv", "pdm", "hatch"}  # `<tool> run <cmd>`
 _INFO_ONLY = {"--version", "--help", "-h", "--collect-only", "--co", "--dry-run", "--no-run", "--listTests", "--list-tests", "-list", "--list"}
+
+
+_GRADLE_VALUE_OPTS = {
+    "-p", "--project-dir", "-b", "--build-file", "-c", "--settings-file", "-g", "--gradle-user-home", "-I",
+    "--init-script", "--tests", "--task", "--console", "--warning-mode", "--max-workers", "--project-cache-dir",
+    "--include-build", "--configuration", "--priority", "--update-locks", "--dependency-verification",
+}
+# These hide the task lines that show a test ran (-q, -w) or run nothing (-m).
+_GRADLE_BLIND = {"-m", "--dry-run", "-q", "--quiet", "-w", "--warn"}
+
+
+def _gradle_tasks(words: list[str]) -> list[str]:
+    """The task names of a gradle command line. Empty when the run cannot be judged: a dry run, quiet output, or a
+    test task excluded with -x."""
+    tasks: list[str] = []
+    i = 1
+    while i < len(words):
+        w = words[i]
+        if w in _GRADLE_BLIND:
+            return []
+        excluded, step = None, 1
+        if w in ("-x", "--exclude-task"):
+            excluded, step = (words[i + 1] if i + 1 < len(words) else ""), 2
+        elif w.startswith("--exclude-task="):
+            excluded = w.split("=", 1)[1]
+        elif w.startswith("-x") and not w.startswith("--"):
+            excluded = w[2:]
+        if excluded is not None:
+            if "test" in excluded.lower():
+                return []
+            i += step
+        elif w in _GRADLE_VALUE_OPTS:
+            i += 2
+        elif w.startswith("-"):
+            i += 1
+        else:
+            tasks.append(w)
+            i += 1
+    return tasks
+
+
+def _gradle_view(start: list[str]) -> list[str]:
+    return [start[0], *_gradle_tasks(start)] if start and start[0].lower() in ("gradle", "gradlew") else start
 
 
 def _command_start(words: list[str]) -> list[str]:
@@ -270,7 +312,7 @@ def _find_run(cmd: str, patterns: list[re.Pattern], need_status: bool = True) ->
         if need_status and any(sep != "&&" for _, _, sep in clauses[i:] if sep is not None):
             continue
         start = _command_start(words)
-        if start and not _INFO_ONLY.intersection(start) and any(p.match(" ".join(start)) for p in patterns):
+        if start and not _INFO_ONLY.intersection(start) and any(p.match(" ".join(_gradle_view(start))) for p in patterns):
             return start
     return None
 
@@ -311,10 +353,12 @@ def _gradle_tests(output: str) -> list[str | None]:
     return [m.group("state") for m in _GRADLE_TEST_TASK.finditer(output[-_GRADLE_READ:])]
 
 
-def _nothing_ran(output: str) -> bool:
+def _nothing_ran(output: str, gradle: bool = False) -> bool:
     tasks = _gradle_tests(output)
     if tasks and all(state in _GRADLE_REUSED for state in tasks):
         return True
+    if gradle and not tasks and "> Task " in output[-_GRADLE_READ:]:
+        return True  # a Gradle log with task lines but no test task in it
     tail = output[-_TAIL_BYTES:]
     return bool(_NOTHING_RAN.search(tail)) and not _SOMETHING_RAN.search(tail)
 
@@ -341,10 +385,11 @@ def _summary_verdict(output: str, start: list[str]) -> str | None:
             return "fail"
         return "pass" if any(ln.startswith("ok") for ln in lines) else None
     if tool == "gradle":
-        if "BUILD FAILED" in tail:
+        window = output[-_GRADLE_READ:]
+        states = _gradle_tests(window)
+        if "FAILED" in states or re.search(r"(?m)^BUILD FAILED\b", window):
             return "fail"
-        executed = any(state in (None, "FAILED") for state in _gradle_tests(output))
-        return "pass" if executed and "BUILD SUCCESSFUL" in tail else None
+        return "pass" if None in states and re.search(r"(?m)^BUILD SUCCESSFUL\b", window) else None
     if tool == "jest":
         found = _JEST.findall(tail)
         if not found:
@@ -369,9 +414,11 @@ def classify_command(cmd: str | None, exit_code, output: str | None = None) -> s
         code = int(exit_code)
     except (TypeError, ValueError):
         return None
-    is_test = _runs(cmd, _TEST_PATTERNS)
+    test_run = _find_run(cmd, _TEST_PATTERNS)
+    is_test = test_run is not None
     is_build = _runs(cmd, _BUILD_PATTERNS)
-    if is_test and code == 0 and output and _nothing_ran(output):
+    gradle = bool(test_run) and _SUMMARY_TOOLS.get(test_run[0].lower()) == "gradle"
+    if is_test and code == 0 and output and _nothing_ran(output, gradle):
         return None  # exit 0, but no test ran: neither a pass nor a failure
     if is_test or is_build:
         kind = "test" if is_test else "build"

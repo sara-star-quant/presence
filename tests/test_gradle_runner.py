@@ -48,7 +48,8 @@ def test_a_gradle_test_task_is_a_test_run(cmd):
 @pytest.mark.parametrize("cmd", [
     "gradle build -x test", "gradle build --exclude-task test", "gradle check -x :app:test", "gradle test --dry-run",
     "gradle test -m", "gradle tasks", "gradle clean", "gradle --version", "gradle dependencies", "gradle compileJava",
-    "gradle testClasses", "echo gradle test",
+    "gradle testClasses", "echo gradle test", "gradle help --task test", "gradle -p test help", "gradle -b test.gradle tasks",
+    "gradle test -q", "gradle test --quiet", "gradle test --warn", "gradle build -xtest", "gradle build --exclude-task=test",
 ])
 def test_a_gradle_run_that_cannot_have_run_tests_is_not_evidence(cmd):
     assert classify_command(cmd, 0) is None
@@ -72,3 +73,20 @@ def test_every_test_task_reused_or_without_sources_is_nothing_ran():
 def test_a_compile_task_with_test_in_its_name_is_not_a_test_task():
     out = "> Task :compileTestJava UP-TO-DATE\n> Task :testClasses UP-TO-DATE\n> Task :test\n\nBUILD SUCCESSFUL in 1s\n"
     assert classify_command("gradle test", 0, out) == "test_pass"
+
+
+def test_a_failed_test_task_is_a_failure_even_when_the_summary_line_says_success():
+    out = "> Task :app:test FAILED\n\nBUILD SUCCESSFUL in 2s\n"
+    assert classify_command("gradle test | tail", 0, out) == "test_fail"
+
+
+def test_a_log_with_task_lines_but_no_test_task_is_not_a_pass():
+    assert classify_command("gradle test", 0, "> Task :compileJava\n> Task :classes\n\nBUILD SUCCESSFUL in 1s\n") is None
+
+
+def test_a_hostile_command_line_cannot_make_the_check_slow():
+    import time
+    for cmd in ("gradle test -x " + "=" * 30000, "gradle " + "-x " * 10000 + "=", "gradle " + ("a:b:" * 7000) + " test"):
+        start = time.monotonic()
+        classify_command(cmd, 0, "> Task :test\n" * 1000)
+        assert time.monotonic() - start < 1.0
