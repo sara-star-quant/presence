@@ -102,7 +102,7 @@ jobs:
   release:
     name: publish GitHub release
     needs: build-rust
-    if: always()   # publish even if some Rust builds fail; release notes are independent
+    # No `if:` override here: a failed or cancelled build skips the publish, so a release never ships without a binary.
     runs-on: ubuntu-latest
     permissions:
       contents: write       # gh release create + asset upload
@@ -230,10 +230,19 @@ jobs:
 
       - name: Collect assets, write SBOM and SHA256SUMS
         id: assets
+        env:
+          EXPECTED_BINARIES: 4   # one per matrix entry above
         run: |
           mkdir -p /tmp/release-files
           if [ -d /tmp/release-assets ]; then
             find /tmp/release-assets -type f -name 'presence-client-*' -exec cp {} /tmp/release-files/ \;
+          fi
+          if [ -f ext/Cargo.toml ]; then
+            found=$(find /tmp/release-files -type f -name 'presence-client-*' | wc -l | tr -d ' ')
+            if [ "$found" != "$EXPECTED_BINARIES" ]; then
+              echo "::error::expected $EXPECTED_BINARIES presence-client binaries, found $found; refusing to publish"
+              exit 1
+            fi
           fi
           if ls /tmp/release-files/presence-client-* >/dev/null 2>&1; then
             echo "have_assets=true" >> "$GITHUB_OUTPUT"

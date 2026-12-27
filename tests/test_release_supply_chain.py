@@ -76,6 +76,14 @@ def test_every_built_asset_is_reachable_from_the_installer():
     assert _workflow_assets() <= _installer_assets()
 
 
+def test_a_failed_build_cannot_publish_a_release_without_its_binary():
+    text = (ROOT / ".github/workflows/release.yml").read_text()
+    job = text[text.index("\n  release:"):]
+    assert "always()" not in job, "the publish job must wait for every build to succeed"
+    expected = re.search(r"EXPECTED_BINARIES:\s*(\d+)", job)
+    assert expected and int(expected.group(1)) == len(_workflow_assets())
+
+
 def test_release_workflow_publishes_checksums_attestations_and_sbom():
     text = (ROOT / ".github/workflows/release.yml").read_text()
     assert "SHA256SUMS" in text
