@@ -35,6 +35,45 @@ def test_atomic_write_overwrites(isolated_state, tmp_path):
     assert p.read_text() == "b"
 
 
+def test_atomic_write_survives_a_writer_that_lands_in_between(isolated_state, tmp_path, monkeypatch):
+    """Two sessions write the same file: the second finishes between the first one's write and its rename."""
+    import os
+    d = tmp_path / "d"
+    p = d / "audit.head"
+    real_replace = os.replace
+    interleaved = []
+
+    def replace_after_a_rival(src, dst):
+        if not interleaved:
+            interleaved.append(True)
+            _common.atomic_write(p, "rival")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace_after_a_rival)
+    _common.atomic_write(p, "first")
+    assert p.read_text() == "first"
+    assert [f.name for f in d.iterdir()] == ["audit.head"]
+
+
+def test_atomic_write_leaves_no_temp_file_when_the_rename_fails(isolated_state, tmp_path, monkeypatch):
+    import os
+
+    def refuse(src, dst):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(os, "replace", refuse)
+    d = tmp_path / "d"
+    with pytest.raises(OSError):
+        _common.atomic_write(d / "model.md", "x")
+    assert list(d.iterdir()) == []
+
+
+def test_atomic_write_keeps_the_owner_only_mode(isolated_state, tmp_path):
+    p = tmp_path / "secret"
+    _common.atomic_write(p, "x")
+    assert (p.stat().st_mode & 0o777) == 0o600
+
+
 def test_settings_missing_returns_default(isolated_state):
     s = _common.settings()
     # solo-dev preset should be loaded from PLUGIN_ROOT
