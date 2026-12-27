@@ -50,6 +50,7 @@ def test_a_gradle_test_task_is_a_test_run(cmd):
     "gradle test -m", "gradle tasks", "gradle clean", "gradle --version", "gradle dependencies", "gradle compileJava",
     "gradle testClasses", "echo gradle test", "gradle help --task test", "gradle -p test help", "gradle -b test.gradle tasks",
     "gradle test -q", "gradle test --quiet", "gradle test --warn", "gradle build -xtest", "gradle build --exclude-task=test",
+    "gradle test -Dorg.gradle.logging.level=quiet", "gradle -v", "gradle --stop", "gradle --status",
 ])
 def test_a_gradle_run_that_cannot_have_run_tests_is_not_evidence(cmd):
     assert classify_command(cmd, 0) is None
@@ -90,3 +91,25 @@ def test_a_hostile_command_line_cannot_make_the_check_slow():
         start = time.monotonic()
         classify_command(cmd, 0, "> Task :test\n" * 1000)
         assert time.monotonic() - start < 1.0
+
+
+def test_a_failing_quiet_run_is_still_a_failure():
+    assert classify_command("gradle test -q", 1) == "test_fail"
+    assert classify_command("./gradlew test --warn", 1) == "test_fail"
+
+
+def test_a_gradle_log_without_any_executed_test_task_is_not_a_pass():
+    assert classify_command("gradle test", 0, "BUILD SUCCESSFUL in 1s\n") is None
+
+
+@pytest.mark.parametrize(("cmd", "guards"), [
+    ("gradle test && git commit -m x", True),
+    ("./gradlew build && git commit -m x", True),
+    ("gradle test -m && git commit -m x", False),
+    ("gradle build -x test && git commit -m x", False),
+    ("gradle -p test help && git commit -m x", False),
+    ("gradle test -q && git commit -m x", True),  # the commit runs only when the tests passed
+])
+def test_a_gradle_run_guards_a_commit_only_when_it_ran_tests(cmd, guards):
+    from verify import run_guards_target
+    assert run_guards_target(cmd, lambda c: c.startswith("git commit")) is guards
