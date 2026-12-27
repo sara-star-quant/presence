@@ -1,0 +1,2 @@
+{"ts":1798348162,"kind":"push","repo":"ae5ca6701aa9","intent":"git push origin main"}
+{"ts":1798348162,"kind":"commit","repo":"ae5ca6701aa9","root":"/private/var/folders/bh/_7hbmvg12psdrpdrjwf_4rrc0000gn/T/presence-fixture-szhman_s/repo","sha":"d63dc8e57bcb43f7db7726fae85c45eb33313e7e","message":"fixture commit","intent":"git commit -m fixture"}
