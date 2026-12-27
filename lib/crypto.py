@@ -87,15 +87,10 @@ def _macos_get_key() -> bytes | None:
 
 
 def _macos_set_key(key: bytes) -> bool:
-    # Delete any existing entry first; security add-generic-password is not idempotent
-    subprocess.run(  # noqa: PLW1510  best-effort cleanup; ignore returncode
-        ["security", "delete-generic-password",
-         "-a", KEYCHAIN_ACCOUNT, "-s", KEYCHAIN_SERVICE],
-        capture_output=True, timeout=5,
-    )
     # `security -i` reads the command from stdin, so the hex key never appears in argv (`ps`).
-    # It can exit 0 after rejecting a command, so the read-back decides success.
-    command = (f"add-generic-password -a {KEYCHAIN_ACCOUNT} -s {KEYCHAIN_SERVICE} -w {key.hex()} "
+    # -U updates the existing entry in place (or creates it), so a failed write keeps the old key.
+    # `security -i` can exit 0 after rejecting a command, so the read-back decides success.
+    command = (f"add-generic-password -U -a {KEYCHAIN_ACCOUNT} -s {KEYCHAIN_SERVICE} -w {key.hex()} "
                "-D presence-data-key -j 'presence: AES-GCM data key for at-rest encryption'\n")
     try:
         subprocess.run(  # noqa: PLW1510  the read-back below is the check

@@ -18,6 +18,7 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from collections.abc import Callable
@@ -297,13 +298,23 @@ def _flock(fd: int, exclusive: bool = True) -> Callable[[], None]:
 def atomic_write(path: str | os.PathLike[str], content: str, mode: int = 0o600) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
+    # A temp name of its own per call: two sessions writing one file must not share it, or the slower one
+    # renames a file that is already gone.
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=p.name + ".", suffix=".tmp")
     try:
-        tmp.chmod(mode)
-    except OSError:
-        pass
-    tmp.replace(p)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def append_jsonl(path: str | os.PathLike[str], obj: dict, mode: int = 0o600) -> None:

@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.17.1
+
+A failed key rotation or a concurrent write no longer loses state.
+
+Nothing needs configuring. On macOS the data key is now updated in place, so a rotation that fails keeps the old key instead of leaving none. Two sessions writing the same state file no longer collide: each write uses its own temporary file.
+
+- Fixed: on macOS, rotating the zerotrust data key deleted the old entry before adding the new one; a failed add left no key and the next write fell back to plain text.
+- Fixed: two sessions writing one file (the audit head, the project model, a counter) shared one temporary name, so the slower write raised when it renamed a file that was already gone. A write that fails also leaves no temporary file behind.
+
 ## v0.17.0
 
 The macOS data key no longer shows up in process listings.

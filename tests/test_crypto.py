@@ -99,6 +99,14 @@ def test_macos_set_key_keeps_the_key_out_of_argv(key, monkeypatch):
     assert any(key.hex() in (stdin or "") for _, stdin in calls)
 
 
+def test_macos_set_key_replaces_in_place_so_a_failed_write_keeps_the_old_key(key, monkeypatch):
+    """Delete-then-add loses the key when the add fails; -U updates the existing entry or creates it."""
+    calls = _record_security(monkeypatch, [key])
+    assert crypto._macos_set_key(key) is True
+    assert [args[:2] for args, _ in calls] == [["security", "-i"]]
+    assert " -U " in calls[0][1]
+
+
 def test_macos_set_key_fails_when_the_key_does_not_read_back(key, monkeypatch):
     """`security -i` can exit 0 after a rejected command, so the read-back is the proof."""
     _record_security(monkeypatch, [None])
