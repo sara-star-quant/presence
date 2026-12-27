@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.18.0
+
+The gate can verify Gradle test runs.
+
+If you work in a Gradle project (Java, Kotlin or Android), nothing needs configuring: `gradle` and `./gradlew` runs now count. The project no longer reads as having no runner. A run counts only when a test task executed. Gradle prints no test count on a pass, so the gate reads its task lines.
+
+- New: `gradle` or `./gradlew` with `test`, `check`, `build` or a module test task (`:app:testDebugUnitTest`, `jvmTest`) records a pass or a failure. `build.gradle(.kts)`, `settings.gradle(.kts)` and `gradlew` mark a runner.
+- New: a result Gradle reused (`UP-TO-DATE`, `FROM-CACHE`, `SKIPPED`, `NO-SOURCE`), a dry run, `-x test` and a quiet run that exits 0 do not count. Add `--rerun-tasks` to force the tests.
+- Limit: Maven and .NET runs are not recognised yet.
+
 ## v0.17.1
 
 A failed key rotation or a concurrent write no longer loses state.
