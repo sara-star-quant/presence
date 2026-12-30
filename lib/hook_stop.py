@@ -11,6 +11,7 @@ from telemetry import record_confidence
 from testinfra import can_be_verified
 from verify import has_unhedged_success_claim, scan_recent
 from warnings_log import warn
+from witness import maybe_publish
 from worktree import view as tree_view
 
 # Default cap on how much transcript we'll read. Most sessions are well under this;
@@ -95,6 +96,9 @@ def main() -> None:
     inp = hook_input()
     cfg = settings()
     cwd = inp.get("cwd") or os.getcwd()
+
+    # Opt-in anchor of the audit head in a transparency log. Detached, never raises, never waits.
+    maybe_publish()
 
     if not (cfg.get("confidence") or {}).get("enabled", True):
         return

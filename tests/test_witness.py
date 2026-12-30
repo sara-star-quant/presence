@@ -1,0 +1,622 @@
+"""Witnessed audit head: publish the audit chain head to a Rekor v1 log and verify it back.
+
+Every network test talks to the in-process fake log below (RFC 6962 tree, ECDSA log key, signed checkpoint and
+signed entry timestamp). Nothing here may reach a real log: a socket guard fails any non-loopback connect.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib
+import json
+import os
+import socket
+import stat
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+
+cryptography = pytest.importorskip("cryptography")
+from cryptography.hazmat.primitives import hashes, serialization  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ec  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey  # noqa: E402
+
+FIXTURES = Path(__file__).parent / "fixtures" / "rekor"
+DASH = chr(0x2014)
+
+
+@pytest.fixture(autouse=True)
+def _loopback_only(monkeypatch):
+    real = socket.socket.connect
+
+    def guarded(self, addr, *a, **kw):
+        host = addr[0] if isinstance(addr, tuple) else ""
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            raise AssertionError(f"test tried to reach {host}: only the fake log may be used")
+        return real(self, addr, *a, **kw)
+
+    monkeypatch.setattr(socket.socket, "connect", guarded)
+
+
+# --- the fake log -------------------------------------------------------------------------------------------
+
+def _h(b: bytes) -> bytes:
+    return hashlib.sha256(b).digest()
+
+
+def _mth(leaves: list[bytes]) -> bytes:
+    n = len(leaves)
+    if n == 0:
+        return _h(b"")
+    if n == 1:
+        return leaves[0]
+    k = 1 << ((n - 1).bit_length() - 1)
+    return _h(b"\x01" + _mth(leaves[:k]) + _mth(leaves[k:]))
+
+
+def _path(m: int, leaves: list[bytes]) -> list[bytes]:
+    n = len(leaves)
+    if n <= 1:
+        return []
+    k = 1 << ((n - 1).bit_length() - 1)
+    if m < k:
+        return _path(m, leaves[:k]) + [_mth(leaves[k:])]
+    return _path(m - k, leaves[k:]) + [_mth(leaves[:k])]
+
+
+class FakeLog:
+    def __init__(self):
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.pem = self.key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        der = self.key.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        self.log_id = hashlib.sha256(der).hexdigest()
+        self.hint = hashlib.sha256(der).digest()[:4]
+        self.leaves: list[bytes] = []
+        self.entries: dict[str, dict] = {}
+        self.posts: list[dict] = []
+        self.mode = "ok"  # ok | error | gone
+        self.srv = HTTPServer(("127.0.0.1", 0), self._handler())
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def _sign(self, data: bytes) -> bytes:
+        return self.key.sign(data, ec.ECDSA(hashes.SHA256()))
+
+    def _render(self, uuid: str) -> dict:
+        e = self.entries[uuid]
+        size = len(self.leaves)
+        root = _mth(self.leaves)
+        text = f"fake-log - 1\n{size}\n{base64.b64encode(root).decode()}\n"
+        sig = base64.b64encode(self.hint + self._sign(text.encode())).decode()
+        sct = {"body": e["body"], "integratedTime": e["integratedTime"], "logID": self.log_id, "logIndex": e["logIndex"]}
+        set_sig = self._sign(json.dumps(sct, sort_keys=True, separators=(",", ":")).encode())
+        return {uuid: {
+            **sct,
+            "verification": {
+                "inclusionProof": {
+                    "checkpoint": f"{text}\n{DASH} fake-log {sig}\n",
+                    "hashes": [x.hex() for x in _path(e["logIndex"], self.leaves)],
+                    "logIndex": e["logIndex"], "rootHash": root.hex(), "treeSize": size,
+                },
+                "signedEntryTimestamp": base64.b64encode(set_sig).decode(),
+            },
+        }}
+
+    def add(self, request: dict) -> str:
+        pc = request["spec"]["proposedContent"]
+        env = json.loads(pc["envelope"])
+        payload = base64.b64decode(env["payload"])
+        pae = b"DSSEv1 %d %s %d %s" % (len(env["payloadType"]), env["payloadType"].encode(), len(payload), payload)
+        pub = serialization.load_pem_public_key(base64.b64decode(pc["verifiers"][0]))
+        assert isinstance(pub, Ed25519PublicKey)
+        pub.verify(base64.b64decode(env["signatures"][0]["sig"]), pae)  # raises when our signature is wrong
+        body = json.dumps({
+            "apiVersion": "0.0.1", "kind": "dsse",
+            "spec": {
+                "envelopeHash": {"algorithm": "sha256", "value": hashlib.sha256(pc["envelope"].encode()).hexdigest()},
+                "payloadHash": {"algorithm": "sha256", "value": hashlib.sha256(payload).hexdigest()},
+                "signatures": [{"signature": env["signatures"][0]["sig"], "verifier": pc["verifiers"][0]}],
+            },
+        }, sort_keys=True, separators=(",", ":")).encode()
+        leaf = _h(b"\x00" + body)
+        uuid = "0123456789abcdef" + leaf.hex()
+        self.entries[uuid] = {"body": base64.b64encode(body).decode(), "integratedTime": int(time.time()),
+                              "logIndex": len(self.leaves)}
+        self.leaves.append(leaf)
+        return uuid
+
+    def _handler(self):
+        log = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, obj=None, raw=None):
+                data = raw if raw is not None else json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                log.posts.append(req)
+                if log.mode == "error":
+                    self._send(500, {"message": "boom"})
+                elif req.get("kind") != "dsse" or req.get("apiVersion") != "0.0.1" or self.path != "/api/v1/log/entries":
+                    self._send(400, {"message": "bad request"})
+                else:
+                    self._send(201, log._render(log.add(req)))
+
+            def do_GET(self):
+                uuid = self.path.rsplit("/", 1)[1]
+                if self.path == "/api/v1/log/publicKey":
+                    self._send(200, raw=log.pem)
+                elif self.path.startswith("/api/v1/log/entries/") and log.mode != "gone" and uuid in log.entries:
+                    self._send(200, log._render(uuid))
+                else:
+                    self._send(404, {"message": "not found"})
+
+        return H
+
+
+@pytest.fixture
+def log():
+    lg = FakeLog()
+    yield lg
+    lg.close()
+
+
+@pytest.fixture
+def wit(isolated_state, monkeypatch):
+    """Reload the modules against this test's state dir and return (witness, audit, configure)."""
+    import _common
+    importlib.reload(_common)
+    import audit
+    import witness
+    importlib.reload(audit)
+    importlib.reload(witness)
+
+    def configure(url=None, **extra):
+        ov = {"witness.enabled": True}
+        if url:
+            ov["witness.url"] = url
+        ov.update(extra)
+        (isolated_state / "settings.json").write_text(json.dumps({"overrides": ov}), encoding="utf-8")
+        importlib.reload(_common)
+        importlib.reload(audit)
+        importlib.reload(witness)
+        return witness
+
+    return witness, audit, configure, isolated_state
+
+
+def _seed(audit, n=3):
+    for i in range(n):
+        audit.append("test_event", {"i": i})
+
+
+# --- real public log data (captured from rekor.sigstore.dev, read only) ---------------------------------------
+
+def _public_entry():
+    d = json.loads((FIXTURES / "public-entry-dsse.json").read_text(encoding="utf-8"))
+    return next(iter(d.values()))
+
+
+def test_inclusion_proof_of_a_real_public_entry_verifies(wit):
+    witness = wit[0]
+    e = _public_entry()
+    ip = e["verification"]["inclusionProof"]
+    leaf = hashlib.sha256(b"\x00" + base64.b64decode(e["body"])).digest()
+    proof = [bytes.fromhex(x) for x in ip["hashes"]]
+    root = bytes.fromhex(ip["rootHash"])
+    assert witness.inclusion_ok(leaf, ip["logIndex"], ip["treeSize"], proof, root)
+    assert not witness.inclusion_ok(leaf, ip["logIndex"] + 1, ip["treeSize"], proof, root)
+    assert not witness.inclusion_ok(leaf, ip["logIndex"], ip["treeSize"], proof[:-1], root)
+    assert not witness.inclusion_ok(hashlib.sha256(b"x").digest(), ip["logIndex"], ip["treeSize"], proof, root)
+
+
+def test_a_real_public_entry_passes_every_log_check_under_the_pinned_log_id(wit):
+    witness = wit[0]
+    pem = (FIXTURES / "public-log-key.pem").read_bytes()
+    assert witness.verify_entry(_public_entry(), pem, witness.PUBLIC_LOG_ID) is None
+
+
+def test_a_real_public_entry_fails_under_another_log_id(wit):
+    witness = wit[0]
+    pem = (FIXTURES / "public-log-key.pem").read_bytes()
+    assert witness.verify_entry(_public_entry(), pem, "0" * 64) is not None
+
+
+@pytest.mark.parametrize("field", ["body", "integratedTime", "logIndex"])
+def test_a_changed_entry_field_breaks_the_log_signature(wit, field):
+    witness = wit[0]
+    pem = (FIXTURES / "public-log-key.pem").read_bytes()
+    e = _public_entry()
+    e[field] = e[field] + 1 if isinstance(e[field], int) else e[field][:-4] + "AAAA"
+    assert witness.verify_entry(e, pem, witness.PUBLIC_LOG_ID) is not None
+
+
+def test_a_forged_checkpoint_root_is_rejected(wit):
+    witness = wit[0]
+    pem = (FIXTURES / "public-log-key.pem").read_bytes()
+    e = _public_entry()
+    e["verification"]["inclusionProof"]["rootHash"] = "00" * 32
+    assert witness.verify_entry(e, pem, witness.PUBLIC_LOG_ID) is not None
+
+
+# --- gating -----------------------------------------------------------------------------------------------
+
+def test_off_by_default_never_dispatches_or_connects(wit, monkeypatch):
+    witness, audit, configure, state = wit
+    _seed(audit)
+    calls = []
+    monkeypatch.setattr(witness, "_dispatch", lambda: calls.append(1))
+    witness.maybe_publish()
+    assert calls == []
+    assert witness.publish()["status"] == "off"
+
+
+def test_zerotrust_egress_block_wins_over_enabled(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"network.egress_allowed": False})
+    _seed(audit)
+    calls = []
+    monkeypatch.setattr(witness, "_dispatch", lambda: calls.append(1))
+    witness.maybe_publish()
+    assert calls == []
+    assert witness.publish()["status"] == "off"
+    assert log.posts == []
+
+
+def test_plain_http_to_another_host_is_refused(wit, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure("http://example.invalid")
+    _seed(audit)
+    assert witness.publish()["status"] == "off"
+
+
+def test_enabled_must_be_the_boolean_true(wit):
+    witness, audit, configure, state = wit
+    (state / "settings.json").write_text(json.dumps({"overrides": {"witness.enabled": "yes"}}), encoding="utf-8")
+    import _common
+    importlib.reload(_common)
+    importlib.reload(witness)
+    assert witness.publish()["status"] == "off"
+
+
+# --- publishing -------------------------------------------------------------------------------------------
+
+def test_publish_sends_only_head_counter_and_timestamp(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    res = witness.publish()
+    assert res["status"] == "published"
+    req = log.posts[0]
+    env = json.loads(req["spec"]["proposedContent"]["envelope"])
+    payload = json.loads(base64.b64decode(env["payload"]))
+    assert set(payload) == {"counter", "head", "ts"}
+    head, lines = audit._tail(audit.audit_path())
+    assert payload["counter"] == lines or payload["counter"] == lines - 1  # the witness line may already be appended
+    assert len(payload["head"]) == 64
+    wire = json.dumps(req)
+    for private in (str(state), str(Path.home()), os.environ.get("USER", "nobody-x"), os.getcwd(), "presence-state"):
+        assert private not in wire
+
+
+def test_the_published_head_is_the_chain_head_at_that_counter(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit, 4)
+    witness.publish()
+    env = json.loads(log.posts[0]["spec"]["proposedContent"]["envelope"])
+    payload = json.loads(base64.b64decode(env["payload"]))
+    hashes_ = [json.loads(x)["hash"] for x in audit.audit_path().read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert hashes_[payload["counter"] - 1] == payload["head"]
+    assert payload["counter"] == 4
+
+
+def test_the_key_is_per_install_private_and_reused_across_publishes(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.publish()
+    _seed(audit, 1)
+    witness.publish()
+    keys = {p["spec"]["proposedContent"]["verifiers"][0] for p in log.posts}
+    assert len(keys) == 1
+    kp = state / "witness.key"
+    assert stat.S_IMODE(kp.stat().st_mode) == 0o600
+    # a second install gets its own key
+    pem_one = base64.b64decode(next(iter(keys)))
+    kp.unlink()
+    witness.publish()
+    pem_two = base64.b64decode(log.posts[-1]["spec"]["proposedContent"]["verifiers"][0])
+    assert pem_one != pem_two
+
+
+def test_publish_records_the_log_reference_locally_and_in_the_audit_chain(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.publish()
+    rec = witness.records()
+    assert len(rec) == 1 and rec[0]["log_index"] == 0 and rec[0]["counter"] == 3
+    chain = audit.audit_path().read_text(encoding="utf-8")
+    assert "witness_published" in chain
+    assert audit.verify_chain()["ok"]
+
+
+def test_nothing_to_publish_without_an_audit_log(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    assert witness.publish()["status"] == "nothing"
+    assert log.posts == []
+
+
+def test_a_failing_log_never_raises_and_leaves_state_intact(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    log.mode = "error"
+    res = witness.publish()
+    assert res["status"] == "failed"
+    assert witness.records() == []
+    assert audit.verify_chain()["ok"]
+
+
+def test_a_dead_log_never_raises(wit):
+    witness, audit, configure, state = wit
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    witness = configure(f"http://127.0.0.1:{port}")
+    _seed(audit)
+    assert witness.publish()["status"] == "failed"
+
+
+def test_without_the_cryptography_package_publish_reports_unavailable(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    monkeypatch.setattr(witness, "_have_crypto", lambda: False)
+    assert witness.publish()["status"] == "unavailable"
+    assert log.posts == []
+
+
+def test_a_response_that_does_not_commit_to_our_payload_is_not_recorded(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    real = log.add
+
+    def lying(request):
+        pc = request["spec"]["proposedContent"]
+        env = json.loads(pc["envelope"])
+        env["payload"] = base64.b64encode(b'{"counter":1,"head":"' + b"0" * 64 + b'","ts":1}').decode()
+        return real({**request, "spec": {"proposedContent": {**pc, "envelope": json.dumps(env)}}})
+
+    monkeypatch.setattr(log, "add", lying)
+    assert witness.publish()["status"] == "failed"
+    assert witness.records() == []
+
+
+# --- the Stop hook path -----------------------------------------------------------------------------------
+
+def test_maybe_publish_dispatches_once_per_interval_and_only_with_new_lines(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    calls = []
+    monkeypatch.setattr(witness, "_dispatch", lambda: calls.append(1))
+    witness.maybe_publish()
+    witness.maybe_publish()  # same interval: no second dispatch
+    assert len(calls) == 1
+
+
+def test_idle_install_does_not_republish(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.publish()
+    st = json.loads((state / "witness.state.json").read_text(encoding="utf-8"))
+    st["last_attempt"] = 0  # interval long past
+    (state / "witness.state.json").write_text(json.dumps(st), encoding="utf-8")
+    calls = []
+    witness._dispatch = lambda: calls.append(1)
+    witness.maybe_publish()
+    assert calls == []  # only the witness's own audit line is new
+
+
+def test_interval_has_a_floor(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.interval_seconds": 1})
+    assert witness.config()["interval"] >= 900
+
+
+def test_maybe_publish_swallows_everything(wit, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure("http://127.0.0.1:9")
+    _seed(audit)
+    monkeypatch.setattr(witness, "_dispatch", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    witness.maybe_publish()  # must not raise
+
+
+def test_the_detached_child_publishes_to_the_log(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.maybe_publish()
+    deadline = time.time() + 20
+    while time.time() < deadline and not log.posts:
+        time.sleep(0.1)
+    assert len(log.posts) == 1
+
+
+def test_the_stop_hook_returns_fast_with_a_dead_log(hook_runner, monkeypatch, capsys):
+    run, state, repo = hook_runner
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    import audit
+    importlib.reload(audit)
+    audit.append("x", {})
+    t0 = time.time()
+    run("hook_stop", {"cwd": str(repo)},
+        settings={"overrides": {"witness.enabled": True, "witness.url": f"http://127.0.0.1:{port}"}})
+    assert time.time() - t0 < 5
+
+
+# --- verification -----------------------------------------------------------------------------------------
+
+def test_verify_is_witnessed_only_when_the_log_confirms_every_record(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.publish()
+    rep = witness.verify()
+    assert rep["status"] == "witnessed", rep
+    assert rep["checked"] == 1
+
+
+def test_verify_offline_says_unwitnessed_never_ok(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.publish()
+    rep = witness.verify(online=False)
+    assert rep["status"] == "unwitnessed"
+    log.close()
+    assert witness.verify()["status"] == "unwitnessed"  # log unreachable
+
+
+def test_verify_with_no_publications_is_unwitnessed(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    assert witness.verify()["status"] == "unwitnessed"
+
+
+def test_verify_under_zerotrust_stays_offline(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.publish()
+    witness = configure(log.url, **{"witness.log_id": log.log_id, "network.egress_allowed": False})
+    assert witness.verify()["status"] == "unwitnessed"
+
+
+def test_a_rewritten_history_is_diverged(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit, 4)
+    witness.publish()
+    # The agent rewrites line 2 and re-chains everything after it, so the chain itself still verifies.
+    path = audit.audit_path()
+    lines = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    lines[1]["details"] = {"i": "rewritten"}
+    prev = lines[0]["hash"]
+    for rec in lines[1:]:
+        rec["prev_hash"] = prev
+        body = {k: v for k, v in rec.items() if k != "hash"}
+        rec["hash"] = hashlib.sha256(prev.encode() + audit._canonical(body)).hexdigest()
+        prev = rec["hash"]
+    path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in lines), encoding="utf-8")
+    audit._write_head(len(lines), prev)
+    assert audit.verify_chain()["ok"]  # the local chain alone cannot tell
+    rep = witness.verify()
+    assert rep["status"] == "diverged"
+
+
+def test_a_deleted_publication_record_is_diverged(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.publish()
+    (state / "witness.jsonl").unlink()
+    assert witness.verify()["status"] == "diverged"
+
+
+def test_an_entry_the_log_never_saw_is_diverged(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.publish()
+    log.mode = "gone"
+    assert witness.verify()["status"] == "diverged"
+
+
+def test_a_log_with_another_id_is_not_trusted(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.publish()
+    witness = configure(log.url, **{"witness.log_id": "ab" * 32})
+    assert witness.verify()["status"] == "unwitnessed"
+
+
+def test_a_custom_url_without_a_pinned_log_id_cannot_be_witnessed(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url)
+    _seed(audit)
+    witness.publish()
+    assert witness.verify()["status"] == "unwitnessed"
+
+
+def test_verify_reports_how_many_lines_came_after_the_last_publication(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit, 3)
+    witness.publish()
+    _seed(audit, 5)
+    assert witness.verify()["lines_after_last_publish"] == 6  # the witness line plus five
+
+
+# --- surface ---------------------------------------------------------------------------------------------
+
+def test_the_schema_knows_the_witness_keys():
+    schema = json.loads((Path(__file__).parent.parent / "presets" / "_schema.json").read_text(encoding="utf-8"))
+    assert set(schema["witness"]) == {"enabled", "url", "interval_seconds", "log_id"}
+
+
+def test_no_bundled_preset_turns_the_witness_on():
+    for p in (Path(__file__).parent.parent / "presets").glob("*.json"):
+        if p.name == "_schema.json":
+            continue
+        assert not (json.loads(p.read_text(encoding="utf-8")).get("witness") or {}).get("enabled"), p.name
+
+
+def test_cli_witness_verify_prints_the_status_first(wit, log, capsys):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.publish()
+    import cli
+    importlib.reload(cli)
+    assert cli.run_witness("verify") == 0
+    assert capsys.readouterr().out.startswith("witnessed")
+    log.close()
+    assert cli.run_witness("verify") == 1
+    assert capsys.readouterr().out.startswith("unwitnessed")
+
+
+def test_cli_witness_publish_respects_the_opt_in(wit, log, capsys):
+    witness, audit, configure, state = wit
+    _seed(audit)
+    import cli
+    importlib.reload(cli)
+    assert cli.run_witness("publish") == 1
+    assert log.posts == []

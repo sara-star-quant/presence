@@ -115,6 +115,26 @@ def run_model(action: str) -> int:
     return 0
 
 
+def run_witness(action: str) -> int:
+    """`witness status` shows the settings and what was published; `publish` anchors the audit head in the log now
+    (needs witness.enabled); `verify` checks every recent publication against the log. The first word of the
+    output is the status: witnessed, unwitnessed or diverged. Only witnessed exits 0."""
+    import witness
+
+    if action == "status":
+        sys.stdout.write("\n".join(witness.status_lines()) + "\n")
+        return 0
+    if action == "publish":
+        res = witness.publish()
+        sys.stdout.write(f"{res['status']}" + (f": log entry {res['log_index']}" if "log_index" in res else "") + "\n")
+        return 0 if res["status"] in ("published", "nothing") else 1
+    rep = witness.verify()
+    why = "; ".join(rep["reasons"])
+    sys.stdout.write(f"{rep['status']}: {rep['checked']} of {rep['records']} publication(s) checked against the log"
+                     + (f"; {why}" if why else "") + "\n")
+    return 0 if rep["status"] == "witnessed" else 1
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="presence: hook + MCP CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -141,6 +161,9 @@ def main() -> None:
     mo = sub.add_parser("model", help="show the project model as text, or replace it from stdin")
     mo.add_argument("action", choices=["show", "replace"])
 
+    wi = sub.add_parser("witness", help="anchor the audit chain head in a transparency log (opt-in) and verify it")
+    wi.add_argument("action", choices=["status", "publish", "verify"])
+
     args = parser.parse_args()
 
     if args.command == "hook":
@@ -149,6 +172,8 @@ def main() -> None:
         run_mcp()
     elif args.command == "model":
         sys.exit(run_model(args.action))
+    elif args.command == "witness":
+        sys.exit(run_witness(args.action))
     elif args.command == "receipt":
         sys.exit(run_receipt(args.rev, args.attach or bool(args.sign_key), args.sign_key, args.statement))
     elif args.command == "verify-evidence":

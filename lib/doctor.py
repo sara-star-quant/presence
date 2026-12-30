@@ -574,6 +574,13 @@ def zerotrust_report() -> list[str]:
     except Exception as exc:  # noqa: BLE001
         lines.append(f"audit chain         : check error: {exc}")
 
+    # Witnessed audit head (opt-in)
+    try:
+        from witness import doctor_line
+        lines.append(doctor_line())
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"audit witness       : check error: {exc}")
+
     # Settings immutability + unlock state
     try:
         from unlock import is_immutable, is_unlocked
