@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.19.0
+
+The gate can verify Maven test runs.
+
+If you work in a Maven project, nothing needs configuring: `mvn`, `./mvnw` and `mvnd` runs now count. The project no longer reads as having no runner. A run counts only when surefire or failsafe report tests that ran, with no failures.
+
+- New: `mvn test`, `verify`, `package`, `install` or a plugin goal such as `surefire:test` records a pass or a failure. `pom.xml` and `mvnw` mark a runner.
+- New: `-DskipTests`, `-Dmaven.test.skip`, a module with no tests, all tests skipped and a quiet run (`-q`) do not count. A commit chained after one is not treated as tested. A run that exits 0 but reports failures (`-fn`, `-Dmaven.test.failure.ignore`) counts as a failure.
+- Fixed: a pytest or cargo summary line with thousands of digits raised an error in the post-tool hook.
+- Limit: .NET runs are not recognised yet.
+
 ## v0.18.0
 
 The gate can verify Gradle test runs.
