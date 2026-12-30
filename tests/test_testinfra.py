@@ -38,6 +38,9 @@ POSITIVE = [
     ("settings.gradle.kts", ""),
     ("gradlew", ""),
     ("app/build.gradle.kts", ""),
+    ("pom.xml", "<project/>"),
+    ("mvnw", ""),
+    ("api/pom.xml", "<project/>"),
     ("web/package.json", json.dumps({"scripts": {"test": "vitest run"}})),
 ]
 

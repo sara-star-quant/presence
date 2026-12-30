@@ -22,6 +22,7 @@ _FILES = (
     "mix.exs", "Rakefile", "jest.config.js", "jest.config.ts", "jest.config.mjs", "jest.config.cjs",
     "vitest.config.js", "vitest.config.ts", "vitest.config.mjs",
     "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew",
+    "pom.xml", "mvnw",
 )
 _TEST_DIRS = ("tests", "test", "spec", "__tests__")
 _JS_RUNNERS = ("jest", "vitest", "mocha")

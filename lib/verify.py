@@ -139,8 +139,12 @@ _TEST_PATTERNS = [
 _GRADLE_PATH = r"(?:\S+\s+)*?(?::?[\w.-]+:)*"
 _TEST_PATTERNS.append(re.compile(
     r"gradlew?\s" + _GRADLE_PATH + r"(?:test|check|allTests|\w*Test|test\w*UnitTest)(?:\s|$)"))
+# Maven: _maven_goals reduces the command line to "test" (a phase that runs surefire or failsafe, or one of their
+# goals) and "compile", so these patterns never see an option value.
+_TEST_PATTERNS.append(re.compile(r"mvn[wd]?\s(?:\S+\s+)*?test(?:\s|$)"))
 _BUILD_PATTERNS = [
     re.compile(r"gradlew?\s" + _GRADLE_PATH + r"build(?:\s|$)"),
+    re.compile(r"mvn[wd]?\s(?:\S+\s+)*?compile(?:\s|$)"),
     re.compile(r"\bnpm\s+run\s+build\b", re.IGNORECASE),
     re.compile(r"\byarn\s+build\b", re.IGNORECASE),
     re.compile(r"\bpnpm\s+(?:run\s+)?build\b", re.IGNORECASE),
@@ -200,12 +204,65 @@ def _gradle_tasks(words: list[str]) -> list[str]:
     return tasks
 
 
-def _gradle_view(start: list[str]) -> list[str]:
-    return [start[0], *_gradle_tasks(start)] if start and start[0].lower() in ("gradle", "gradlew") else start
+_MAVEN_VALUE_OPTS = {
+    "-f", "--file", "-pl", "--projects", "-rf", "--resume-from", "-s", "--settings", "-gs", "--global-settings",
+    "-t", "--toolchains", "-gt", "--global-toolchains", "-T", "--threads", "-P", "--activate-profiles",
+    "-l", "--log-file", "-b", "--builder", "-D", "--define",
+}
+_MAVEN_BLIND = {"-v", "--version", "-h", "--help"}
+# Lifecycle phases that run surefire (test) or failsafe (integration-test, verify) and the phases after them.
+_MAVEN_TEST_PHASES = {"test", "integration-test", "verify", "package", "install", "deploy"}
+
+
+_MAVEN_SKIP_PROPS = {"skipTests", "maven.test.skip", "maven.test.skip.exec"}
+
+
+def _maven_goals(words: list[str]) -> list[str]:
+    """The goals of a mvn command line, as "test" (it runs tests) or "compile". Options and their values are
+    dropped, so `-pl test` or `-D test` is never taken for a goal. Empty for version and help calls, and a skip
+    property (`-DskipTests`, `-Dmaven.test.skip=true`; the last value wins) removes the test goals."""
+    goals: list[str] = []
+    skip: dict[str, bool] = {}
+    i = 1
+    while i < len(words):
+        w = words[i]
+        if w in _MAVEN_BLIND:
+            return []
+        prop = None
+        if w in ("-D", "--define") and i + 1 < len(words):
+            prop = words[i + 1]
+        elif w.startswith("-D") and len(w) > 2:
+            prop = w[2:]
+        if prop is not None:
+            name, _, value = prop.partition("=")
+            if name in _MAVEN_SKIP_PROPS:
+                skip[name] = value == "" or value.lower() == "true"
+        if w in _MAVEN_VALUE_OPTS:
+            i += 2
+            continue
+        if not w.startswith("-"):
+            plugin_goal = w.split("@", 1)[0].rsplit(":", 1)[-1] if ":" in w else ""
+            if w in _MAVEN_TEST_PHASES or plugin_goal in ("test", "integration-test"):
+                goals.append("test")
+            elif w in ("compile", "test-compile"):
+                goals.append("compile")
+        i += 1
+    return [g for g in goals if g != "test"] if any(skip.values()) else goals
+
+
+def _runner_view(start: list[str]) -> list[str]:
+    if not start:
+        return start
+    tool = start[0].lower()
+    if tool in ("gradle", "gradlew"):
+        return [start[0], *_gradle_tasks(start)]
+    if tool in ("mvn", "mvnw", "mvnd"):
+        return [start[0], *_maven_goals(start)]
+    return start
 
 
 def _start_matches(start: list[str], patterns: list[re.Pattern]) -> bool:
-    text = " ".join(_gradle_view(start))
+    text = " ".join(_runner_view(start))
     return any(p.match(text) for p in patterns)
 
 
@@ -335,7 +392,7 @@ _PYTEST = re.compile(r"(?m)^[= ]*(\d+ [a-z]+(?:, \d+ [a-z]+)*) in [\d.]+s")
 _CARGO = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed")
 _JEST = re.compile(r"(?m)^[ \t]*Tests:?[ \t]+(.*)$")
 _SUMMARY_TOOLS = {"pytest": "pytest", "cargo": "cargo", "go": "go", "jest": "jest", "vitest": "jest",
-                  "gradle": "gradle", "gradlew": "gradle"}
+                  "gradle": "gradle", "gradlew": "gradle", "mvn": "maven", "mvnw": "maven", "mvnd": "maven"}
 _GRADLE_TEST_TASK = re.compile(
     r"(?m)^> Task (?::[\w.-]+)*:(?:test|allTests|\w*Test|test\w*UnitTest)"
     r"(?: (?P<state>UP-TO-DATE|NO-SOURCE|SKIPPED|FROM-CACHE|FAILED))?[ \t]*$")
@@ -358,6 +415,35 @@ def _gradle_tests(output: str) -> list[str | None]:
     """The state of each Gradle test task line (None: it executed). Gradle prints no test count on a pass, so the
     task line is the evidence: UP-TO-DATE, FROM-CACHE, SKIPPED and NO-SOURCE mean no test executed in this run."""
     return [m.group("state") for m in _GRADLE_TEST_TASK.finditer(output[-_GRADLE_READ:])]
+
+
+# The module summary of surefire and failsafe. The per-class lines end in "Time elapsed", so the anchor skips them;
+# a test that recovered on a rerun shows up as "Flakes" with no failure.
+_MAVEN_SUMMARY = re.compile(
+    r"(?m)^\[(?:INFO|WARNING|ERROR)\] Tests run: (\d{1,9}), Failures: (\d{1,9}), Errors: (\d{1,9}), Skipped: (\d{1,9})(?:, Flakes: \d{1,9})?[ \t]*$")
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_MAVEN_READ = 4_000_000
+
+
+def _maven_text(output: str) -> str:
+    return _ANSI.sub("", output[-_MAVEN_READ:])
+
+
+_MAVEN_BUILD_FAILURE = re.compile(r"(?m)^\[(?:INFO|ERROR)\] BUILD FAILURE\b")
+
+
+def _maven_verdict(output: str) -> str | None:
+    """`fail` when a module reported a failure or error or the build failed (a run can exit 0 with either:
+    -Dmaven.test.failure.ignore, --fail-never), `pass` when tests ran (run minus skipped) and none failed, else
+    None. Summed over the modules: they print one summary each. A log longer than the window is never a pass,
+    since a failure may sit in the part that was not read."""
+    text = _maven_text(output)
+    found = [tuple(map(int, m)) for m in _MAVEN_SUMMARY.findall(text)]
+    if any(f or e for _, f, e, _ in found) or _MAVEN_BUILD_FAILURE.search(text):
+        return "fail"
+    if len(output) > _MAVEN_READ:
+        return None
+    return "pass" if any(run > skipped for run, _, _, skipped in found) else None
 
 
 def _nothing_ran(output: str, gradle: bool = False) -> bool:
@@ -397,6 +483,11 @@ def _summary_verdict(output: str, start: list[str]) -> str | None:
         if "FAILED" in states or re.search(r"(?m)^BUILD FAILED\b", window):
             return "fail"
         return "pass" if None in states and re.search(r"(?m)^BUILD SUCCESSFUL\b", window) else None
+    if tool == "maven":
+        verdict = _maven_verdict(output)
+        if verdict == "fail":
+            return "fail"
+        return "pass" if verdict == "pass" and re.search(r"(?m)^\[INFO\] BUILD SUCCESS\b", _maven_text(output)) else None
     if tool == "jest":
         found = _JEST.findall(tail)
         if not found:
@@ -427,7 +518,15 @@ def classify_command(cmd: str | None, exit_code, output: str | None = None) -> s
     gradle = bool(test_run) and _SUMMARY_TOOLS.get(test_run[0].lower()) == "gradle"
     if gradle and code == 0 and any(_GRADLE_QUIET.fullmatch(w) for w in test_run):
         return None  # quiet output hides the task lines that show a test ran
-    if is_test and code == 0 and output and _nothing_ran(output, gradle):
+    maven = bool(test_run) and _SUMMARY_TOOLS.get(test_run[0].lower()) == "maven"
+    if maven and code == 0 and output is not None:
+        # surefire prints nothing at all under -q, so an empty log is no evidence either
+        verdict = _maven_verdict(output)
+        if verdict == "fail":
+            return "test_fail"  # exit 0 with failures: -Dmaven.test.failure.ignore, --fail-never
+        if verdict is None:
+            return None
+    elif is_test and code == 0 and output and _nothing_ran(output, gradle):
         return None  # exit 0, but no test ran: neither a pass nor a failure
     if is_test or is_build:
         kind = "test" if is_test else "build"
