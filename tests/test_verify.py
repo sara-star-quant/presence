@@ -311,3 +311,13 @@ def test_a_huge_command_is_not_parsed_for_a_test_run():
 def test_a_run_inside_parentheses_is_still_a_run():
     assert classify_command("(pytest -q)", 0) == "test_pass"
     assert classify_command("(cd repo && pytest -q)", 1) == "test_fail"
+
+
+@pytest.mark.parametrize(("cmd", "out"), [
+    ("pytest | tail", "= " + "9" * 5000 + " passed in 1.0s\n"),
+    ("pytest | tail", "= 1 failed, " + "9" * 5000 + " passed in 1.0s\n"),
+    ("cargo test | tail", "test result: ok. " + "9" * 5000 + " passed; 0 failed\n"),
+    ("cargo test | tail", "test result: ok. 1 passed; " + "9" * 5000 + " failed\n"),
+])
+def test_a_huge_number_in_a_summary_line_cannot_crash_the_check(cmd, out):
+    assert classify_command(cmd, 0, out) is None

@@ -411,8 +411,8 @@ def _runs(cmd: str, patterns: list[re.Pattern]) -> bool:
 _TAIL_BYTES = 8192
 # Patterns here run on text a test can print, so each one must be unambiguous (no nested or
 # overlapping repetition): `\w+` would also match the digits of the next item.
-_PYTEST = re.compile(r"(?m)^[= ]*(\d+ [a-z]+(?:, \d+ [a-z]+)*) in [\d.]+s")
-_CARGO = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed")
+_PYTEST = re.compile(r"(?m)^[= ]*(\d{1,9} [a-z]+(?:, \d{1,9} [a-z]+)*) in [\d.]+s")
+_CARGO = re.compile(r"test result: (ok|FAILED)\. (\d{1,9}) passed; (\d{1,9}) failed")
 _JEST = re.compile(r"(?m)^[ \t]*Tests:?[ \t]+(.*)$")
 _SUMMARY_TOOLS = {"pytest": "pytest", "cargo": "cargo", "go": "go", "jest": "jest", "vitest": "jest",
                   "gradle": "gradle", "gradlew": "gradle", "mvn": "maven", "mvnw": "maven", "mvnd": "maven"}
@@ -486,7 +486,7 @@ def _summary_verdict(output: str, start: list[str]) -> str | None:
     tail = output[-_TAIL_BYTES:]
     if tool == "pytest":
         found = _PYTEST.findall(tail)
-        counts = {w: int(n) for n, w in re.findall(r"(\d+) (\w+)", found[-1])} if found else {}
+        counts = {w: int(n) for n, w in re.findall(r"(\d{1,9}) (\w+)", found[-1])} if found else {}
         if counts.get("failed") or counts.get("error") or counts.get("errors"):
             return "fail"
         return "pass" if counts.get("passed") else None
