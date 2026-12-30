@@ -215,28 +215,49 @@ _MAVEN_TEST_PHASES = {"test", "integration-test", "verify", "package", "install"
 
 
 _MAVEN_SKIP_PROPS = {"skipTests", "maven.test.skip", "maven.test.skip.exec"}
+_MAVEN_IGNORE_PROPS = {"maven.test.failure.ignore", "testFailureIgnore"}
+
+
+def _maven_props(words: list[str]) -> dict[str, bool]:
+    """The boolean value of each -D property of a mvn command line (-Dx, -D x, --define x, --define=x). The last
+    value wins, a bare -Dx is true."""
+    props: dict[str, bool] = {}
+    i = 1
+    while i < len(words):
+        w = words[i]
+        prop = None
+        if w in ("-D", "--define") and i + 1 < len(words):
+            prop = words[i + 1]
+        elif w.startswith("--define="):
+            prop = w[len("--define="):]
+        elif w.startswith("-D") and len(w) > 2:
+            prop = w[2:]
+        if prop is not None:
+            name, _, value = prop.partition("=")
+            props[name] = value == "" or value.lower() == "true"
+        i += 2 if w in _MAVEN_VALUE_OPTS else 1
+    return props
+
+
+def _maven_ignores_failures(words: list[str]) -> bool:
+    """True for a mvn run whose exit status 0 does not mean the tests passed: --fail-never, or a property that lets
+    failing tests through."""
+    if not words or words[0].lower() not in ("mvn", "mvnw", "mvnd"):
+        return False
+    props = _maven_props(words)
+    return "-fn" in words[1:] or "--fail-never" in words[1:] or any(props.get(n) for n in _MAVEN_IGNORE_PROPS)
 
 
 def _maven_goals(words: list[str]) -> list[str]:
     """The goals of a mvn command line, as "test" (it runs tests) or "compile". Options and their values are
     dropped, so `-pl test` or `-D test` is never taken for a goal. Empty for version and help calls, and a skip
-    property (`-DskipTests`, `-Dmaven.test.skip=true`; the last value wins) removes the test goals."""
+    property (`-DskipTests`, `-Dmaven.test.skip=true`) removes the test goals."""
     goals: list[str] = []
-    skip: dict[str, bool] = {}
     i = 1
     while i < len(words):
         w = words[i]
         if w in _MAVEN_BLIND:
             return []
-        prop = None
-        if w in ("-D", "--define") and i + 1 < len(words):
-            prop = words[i + 1]
-        elif w.startswith("-D") and len(w) > 2:
-            prop = w[2:]
-        if prop is not None:
-            name, _, value = prop.partition("=")
-            if name in _MAVEN_SKIP_PROPS:
-                skip[name] = value == "" or value.lower() == "true"
         if w in _MAVEN_VALUE_OPTS:
             i += 2
             continue
@@ -247,7 +268,8 @@ def _maven_goals(words: list[str]) -> list[str]:
             elif w in ("compile", "test-compile"):
                 goals.append("compile")
         i += 1
-    return [g for g in goals if g != "test"] if any(skip.values()) else goals
+    props = _maven_props(words)
+    return [g for g in goals if g != "test"] if any(props.get(n) for n in _MAVEN_SKIP_PROPS) else goals
 
 
 def _runner_view(start: list[str]) -> list[str]:
@@ -351,6 +373,7 @@ def run_guards_target(cmd: str, is_target) -> bool:
             j -= 1
             start = _command_start(clauses[j][0])
             if (start and not _INFO_ONLY.intersection(start) and clauses[j][1] in (None, ";", "&&")
+                    and not _maven_ignores_failures(start)
                     and _start_matches(start, _TEST_PATTERNS + _BUILD_PATTERNS)):
                 return True
             if not _leaves_tree_alone(clauses[j][0]):
@@ -514,7 +537,8 @@ def classify_command(cmd: str | None, exit_code, output: str | None = None) -> s
         return None
     test_run = _find_run(cmd, _TEST_PATTERNS)
     is_test = test_run is not None
-    is_build = _runs(cmd, _BUILD_PATTERNS)
+    build_run = _find_run(cmd, _BUILD_PATTERNS)
+    is_build = build_run is not None
     gradle = bool(test_run) and _SUMMARY_TOOLS.get(test_run[0].lower()) == "gradle"
     if gradle and code == 0 and any(_GRADLE_QUIET.fullmatch(w) for w in test_run):
         return None  # quiet output hides the task lines that show a test ran
@@ -528,6 +552,9 @@ def classify_command(cmd: str | None, exit_code, output: str | None = None) -> s
             return None
     elif is_test and code == 0 and output and _nothing_ran(output, gradle):
         return None  # exit 0, but no test ran: neither a pass nor a failure
+    if (not is_test and build_run and _SUMMARY_TOOLS.get(build_run[0].lower()) == "maven" and code == 0
+            and output is not None and _MAVEN_BUILD_FAILURE.search(_maven_text(output))):
+        return "build_fail"  # --fail-never exits 0 although a module failed to build
     if is_test or is_build:
         kind = "test" if is_test else "build"
         return f"{kind}_{'pass' if code == 0 else 'fail'}"

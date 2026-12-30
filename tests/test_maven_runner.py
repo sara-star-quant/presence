@@ -97,6 +97,19 @@ def test_a_flag_that_does_not_skip_tests_leaves_the_run_a_test_run(cmd):
     assert classify_command(cmd, 0) == "test_pass"
 
 
+def test_a_build_that_failed_at_exit_zero_is_a_failure():
+    out = (FIXTURES / "maven-fail-never.txt").read_text()
+    assert classify_command("mvn compile -fn", 0, out) == "build_fail"
+    assert classify_command("mvn compile --fail-never", 0, out) == "build_fail"
+    assert classify_command("mvn compile", 0, _out("compile")) == "build_pass"
+
+
+@pytest.mark.parametrize("cmd", ["mvn test --define=skipTests", "mvn test --define skipTests", "mvn test --define=maven.test.skip=true"])
+def test_the_long_define_form_skips_tests_too(cmd):
+    assert classify_command(cmd, 0) is None
+    assert classify_command("mvn test --define=skipTests=false", 0) == "test_pass"
+
+
 def test_a_skip_flag_does_not_hide_a_compile():
     assert classify_command("mvn compile -DskipTests", 0) == "build_pass"
 
@@ -182,6 +195,18 @@ def test_a_huge_log_is_read_in_linear_time():
     ("mvn compile -DskipTests && git commit -m x", True),
     ("mvn test -DskipTests=false && git commit -m x", True),
     ("mvn verify -DskipITs && git commit -m x", True),  # unit tests still run
+    ("mvn test --define=skipTests && git commit -m x", False),
+    ("mvn test --define skipTests=true && git commit -m x", False),
+    ("mvn test --define=skipTests=false && git commit -m x", True),
+    # an exit status of 0 does not mean the tests passed
+    ("mvn -fn test && git commit -m x", False),
+    ("mvn test --fail-never && git commit -m x", False),
+    ("mvn test -Dmaven.test.failure.ignore=true && git commit -m x", False),
+    ("mvn test -Dmaven.test.failure.ignore && git commit -m x", False),
+    ("mvn test -D maven.test.failure.ignore=true && git commit -m x", False),
+    ("mvn test --define=testFailureIgnore=true && git commit -m x", False),
+    ("mvn compile -fn && git commit -m x", False),
+    ("mvn test -Dmaven.test.failure.ignore=false && git commit -m x", True),
 ])
 def test_a_maven_run_guards_a_commit_only_when_it_ran_tests(cmd, guards):
     assert run_guards_target(cmd, lambda c: c.startswith("git commit")) is guards
