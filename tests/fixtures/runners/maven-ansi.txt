@@ -1,0 +1,41 @@
+[[34;1mINFO[0m] Scanning for projects...
+[[34;1mINFO[0m] 
+[[34;1mINFO[0m] [1m-----------------------------< [0m[36mdemo:demo[0m[1m >------------------------------[0m
+[[34;1mINFO[0m] [1mBuilding demo 1.0[0m
+[[34;1mINFO[0m]   from pom.xml
+[[34;1mINFO[0m] [1m--------------------------------[ jar ]---------------------------------[0m
+[[34;1mINFO[0m] Loaded 25141 auto-discovered prefixes for remote repository central (prefixes-central.txt)
+[[34;1mINFO[0m] 
+[[34;1mINFO[0m] [1m--- [0m[32mresources:3.5.0:resources[0m [1m(default-resources)[0m @ [36mdemo[0m[1m ---[0m
+[[34;1mINFO[0m] skip non existing resourceDirectory /work/demo/src/main/resources
+[[34;1mINFO[0m] 
+[[34;1mINFO[0m] [1m--- [0m[32mcompiler:3.16.0:compile[0m [1m(default-compile)[0m @ [36mdemo[0m[1m ---[0m
+[[34;1mINFO[0m] Recompiling the module because of [1mchanged source code[m.
+[[34;1mINFO[0m] Compiling 1 source file with javac [debug release 17] to target/classes
+[[34;1mINFO[0m] 
+[[34;1mINFO[0m] [1m--- [0m[32mresources:3.5.0:testResources[0m [1m(default-testResources)[0m @ [36mdemo[0m[1m ---[0m
+[[34;1mINFO[0m] skip non existing resourceDirectory /work/demo/src/test/resources
+[[34;1mINFO[0m] 
+[[34;1mINFO[0m] [1m--- [0m[32mcompiler:3.16.0:testCompile[0m [1m(default-testCompile)[0m @ [36mdemo[0m[1m ---[0m
+[[34;1mINFO[0m] Recompiling the module because of [1mchanged dependency[m.
+[[34;1mINFO[0m] Compiling 1 source file with javac [debug release 17] to target/test-classes
+[[34;1mINFO[0m] 
+[[34;1mINFO[0m] [1m--- [0m[32msurefire:3.6.1:test[0m [1m(default-test)[0m @ [36mdemo[0m[1m ---[0m
+[[34;1mINFO[0m] Using auto detected provider org.apache.maven.surefire.junitplatform.JUnitPlatformProvider
+[[34;1mINFO[0m] 
+[[34;1mINFO[0m] -------------------------------------------------------
+[[34;1mINFO[0m]  T E S T S
+[[34;1mINFO[0m] -------------------------------------------------------
+[[34;1mINFO[0m] Running demo.[1mAppTest[m
+[[34;1mINFO[0m] [1;32mTests run: [0;1;32m3[m, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.038 s -- in demo.[1mAppTest[m
+[[34;1mINFO[0m] 
+[[34;1mINFO[0m] Results:
+[[34;1mINFO[0m] 
+[[34;1mINFO[0m] [1;32mTests run: 3, Failures: 0, Errors: 0, Skipped: 0[m
+[[34;1mINFO[0m] 
+[[34;1mINFO[0m] [1m------------------------------------------------------------------------[0m
+[[34;1mINFO[0m] [32;1mBUILD SUCCESS[0m
+[[34;1mINFO[0m] [1m------------------------------------------------------------------------[0m
+[[34;1mINFO[0m] Total time:  1.287 s
+[[34;1mINFO[0m] Finished at: 2026-12-30T15:28:32+01:00
+[[34;1mINFO[0m] [1m------------------------------------------------------------------------[0m
