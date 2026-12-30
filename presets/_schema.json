@@ -53,6 +53,12 @@
   "settings": {
     "immutable": "bool"
   },
+  "witness": {
+    "enabled": "bool",
+    "url": "string",
+    "interval_seconds": "int",
+    "log_id": "string"
+  },
   "git": {
     "timeout_seconds": "int"
   }

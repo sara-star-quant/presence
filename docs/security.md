@@ -74,6 +74,17 @@ A claim is only as good as the test that fails when it breaks. This table lists 
 
 The PreToolUse commit/push confidence gate is an advisory nudge, not an access control: it is trivially bypassable (rename the command, split it, run git directly) and is meant to prompt verification, not to enforce it.
 
+## Witnessed audit head (opt-in)
+
+The audit chain is tamper-evident against corruption and outsiders. A process running as you can still rewrite the log and its head file together. The witness closes that gap for history: presence publishes the chain head to a Rekor v1 transparency log, which timestamps it and keeps it. After that, rewriting any line at or before a published head is detectable.
+
+Turn it on with the dotted override `witness.enabled: true` in `settings.json`. It stays off under zerotrust, which blocks all network egress. No bundled preset enables it. Publishing needs the optional `cryptography` package.
+
+- **What leaves the machine:** the head hash, the line count and a timestamp, in a DSSE envelope signed by an Ed25519 key. Each install generates the key once (`witness.key` in the state directory, mode 0600) and uses it for nothing else. No path, user name, repository name or preset goes out. The entry and the public key are public and permanent.
+- **When:** from the Stop hook at most once per `witness.interval_seconds` (default 3600, floor 900) and only when the chain has new lines. A detached child does the work, so a slow or dead log never delays a turn. A failure logs one warning and retries after the interval.
+- **Verify:** `python3 lib/cli.py witness verify` fetches the recent entries and checks each against the pinned log id: the Merkle inclusion proof, the signed checkpoint and the signed entry timestamp. It also checks that the entry commits to the recorded payload and key. The first word of the output is `witnessed`, `unwitnessed` or `diverged`. An offline, unreachable or unpinned log gives `unwitnessed`, never an all-clear. `publish` anchors the head now and `status` shows the settings.
+- **Limits:** lines appended after the last publication stay unwitnessed until the next one. `verify` counts them. An agent that deletes the publication records, the audit lines and the key leaves nothing to compare. The answer is then `unwitnessed`. The client speaks Rekor v1 (the public-good default). It does not speak v2. Another log needs `witness.url` and `witness.log_id` (the SHA-256 of its public key, hex). The public instance publishes no acceptable-use terms for this kind of entry, so the ceiling is one entry per hour for each active install.
+
 ## Privacy posture
 
 - **All state is local.** Nothing is uploaded by `presence`. Ever.

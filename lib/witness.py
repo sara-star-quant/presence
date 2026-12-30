@@ -1,0 +1,527 @@
+"""Witnessed audit head: anchor the audit chain head in a Rekor v1 transparency log.
+
+The audit chain is tamper-evident against corruption and outsiders. An agent running as the same user can rewrite the
+log and its head file together. A published head cannot be rewritten after the fact: the log timestamps it and the agent
+cannot delete the entry. So "history before a published head was rewritten" becomes detectable. Lines appended after the
+last publication are not witnessed until the next one.
+
+Off by default and off under zerotrust (network.egress_allowed: false). Settings, as dotted overrides:
+
+    witness.enabled          true to opt in (the boolean, nothing else counts)
+    witness.url              log base URL, default https://rekor.sigstore.dev (https, or http to this machine)
+    witness.interval_seconds minimum seconds between publishes, default 3600, floor 900
+    witness.log_id           sha256 of the log's public key (DER, hex); needed for any url other than the default
+
+An entry carries three values: the chain head hash, the line count and a timestamp. It is a DSSE envelope signed with an
+Ed25519 key generated once per install (state_dir/witness.key, mode 0600) and used for nothing else. Rekor v1 is the
+public-good default; v2 has no get-by-index API and a rotating host, so this client speaks v1 only.
+
+Verification pins the log by its id: the public key fetched from the log must hash to the pinned id. It then checks the
+Merkle inclusion proof, the signed checkpoint and the signed entry timestamp, and that the entry commits to the payload
+and key recorded locally. Without every one of those, the answer is "unwitnessed", never "ok".
+
+Publishing runs in a detached child so a slow or dead log never delays the Stop hook.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import json
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+
+from _common import _flock, append_jsonl, atomic_write, now_ts, settings, state_dir
+
+DEFAULT_URL = "https://rekor.sigstore.dev"
+PUBLIC_LOG_ID = "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d"
+PAYLOAD_TYPE = "application/vnd.presence.audit-head.v1+json"
+DEFAULT_INTERVAL = 3600
+MIN_INTERVAL = 900
+VERIFY_LIMIT = 50  # newest publications checked against the log per run
+_TIMEOUT = 10.0
+_MAX_BODY = 1_000_000
+
+
+class _Unreachable(Exception):
+    pass
+
+
+class _Failed(Exception):
+    pass
+
+
+def _have_crypto() -> bool:
+    try:
+        import cryptography  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+# --- configuration ----------------------------------------------------------------------------------------
+
+def _view() -> dict:
+    """Settings as written, with the zerotrust egress block applied but not the opt-in."""
+    from notify import _allowed_url
+
+    cfg = settings()
+    w = cfg.get("witness") or {}
+    url = w.get("url") or DEFAULT_URL
+    log_id = w.get("log_id")
+    if not (isinstance(log_id, str) and len(log_id) == 64):
+        log_id = PUBLIC_LOG_ID if str(url).rstrip("/") == DEFAULT_URL else ""
+    interval = w.get("interval_seconds")
+    if not isinstance(interval, int) or isinstance(interval, bool):
+        interval = DEFAULT_INTERVAL
+    return {
+        "enabled": w.get("enabled") is True,
+        "url": str(url).rstrip("/"),
+        "url_ok": _allowed_url(url),
+        "log_id": log_id.lower(),
+        "interval": max(MIN_INTERVAL, interval),
+        "egress": (cfg.get("network") or {}).get("egress_allowed", True) is not False,
+    }
+
+
+def config() -> dict | None:
+    """The settings when publishing is allowed, else None."""
+    v = _view()
+    return v if v["enabled"] and v["egress"] and v["url_ok"] else None
+
+
+# --- files ------------------------------------------------------------------------------------------------
+
+def _records_path():
+    return state_dir() / "witness.jsonl"
+
+
+def _state_path():
+    return state_dir() / "witness.state.json"
+
+
+def _key_path():
+    return state_dir() / "witness.key"
+
+
+def records() -> list[dict]:
+    try:
+        raw = _records_path().read_text(encoding="utf-8")
+    except OSError:
+        return []
+    out = []
+    for line in raw.splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and isinstance(r.get("counter"), int) and isinstance(r.get("head"), str):
+            out.append(r)
+    return out
+
+
+def _state() -> dict:
+    try:
+        s = json.loads(_state_path().read_text(encoding="utf-8"))
+        return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _chain_hashes() -> list[str | None]:
+    from audit import audit_path
+
+    try:
+        raw = audit_path().read_text(encoding="utf-8", errors="replace").split("\n")
+    except OSError:
+        return []
+    out: list[str | None] = []
+    for line in raw:
+        if not line.strip():
+            continue
+        try:
+            h = json.loads(line).get("hash")
+        except (ValueError, AttributeError):
+            h = None
+        out.append(h if isinstance(h, str) else None)
+    return out
+
+
+# --- crypto -----------------------------------------------------------------------------------------------
+
+def _private_key():
+    import os
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    p = _key_path()
+    try:
+        return serialization.load_pem_private_key(p.read_bytes(), None)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        raise _Failed("the witness key is unreadable") from exc
+    key = Ed25519PrivateKey.generate()
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return _private_key()
+    with os.fdopen(fd, "wb") as f:
+        f.write(pem)
+    return key
+
+
+def _public_pem(key) -> bytes:
+    from cryptography.hazmat.primitives import serialization
+
+    return key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def _pae(payload_type: str, payload: bytes) -> bytes:
+    t = payload_type.encode("ascii")
+    return b"DSSEv1 %d %s %d %s" % (len(t), t, len(payload), payload)
+
+
+def _b64(b: bytes) -> str:
+    return base64.b64encode(b).decode("ascii")
+
+
+def _canonical(obj: dict) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+# --- log verification -------------------------------------------------------------------------------------
+
+def inclusion_ok(leaf: bytes, index: int, size: int, proof: list[bytes], root: bytes) -> bool:
+    """RFC 9162 section 2.1.3.2: does the audit path take this leaf to this root?"""
+    if not (isinstance(index, int) and isinstance(size, int)) or index < 0 or index >= size:
+        return False
+    fn, sn, r = index, size - 1, leaf
+    for p in proof:
+        if sn == 0:
+            return False
+        if fn & 1 or fn == sn:
+            r = hashlib.sha256(b"\x01" + p + r).digest()
+            if not fn & 1:
+                while not fn & 1 and fn != 0:
+                    fn >>= 1
+                    sn >>= 1
+        else:
+            r = hashlib.sha256(b"\x01" + r + p).digest()
+        fn >>= 1
+        sn >>= 1
+    return sn == 0 and r == root
+
+
+def verify_entry(entry: dict, log_key_pem: bytes, log_id: str, payload_hash: str | None = None,
+                 verifier_b64: str | None = None) -> str | None:
+    """None when the entry is genuinely in the pinned log, else a short reason."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    try:
+        key = serialization.load_pem_public_key(log_key_pem)
+        if not isinstance(key, ec.EllipticCurvePublicKey):
+            return "the log key is not an EC key"
+        der = key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        if hashlib.sha256(der).hexdigest() != log_id:
+            return "the log key does not match the pinned log id"
+        if entry.get("logID") != log_id:
+            return "the entry names another log"
+        body = base64.b64decode(entry["body"], validate=True)
+        ver = entry["verification"]
+        ip = ver["inclusionProof"]
+        root = bytes.fromhex(ip["rootHash"])
+        leaf = hashlib.sha256(b"\x00" + body).digest()
+        if not inclusion_ok(leaf, ip["logIndex"], ip["treeSize"], [bytes.fromhex(x) for x in ip["hashes"]], root):
+            return "the inclusion proof does not reach the log root"
+        text, sep, sigs = ip["checkpoint"].partition("\n\n")
+        text += "\n"
+        lines = text.split("\n")
+        if not sep or int(lines[1]) != ip["treeSize"] or lines[2] != _b64(root):
+            return "the checkpoint does not match the proof"
+        sig_line = next(ln for ln in sigs.split("\n") if ln.startswith(chr(0x2014) + " "))
+        raw = base64.b64decode(sig_line.split(" ", 2)[2], validate=True)
+        if raw[:4] != hashlib.sha256(der).digest()[:4]:
+            return "the checkpoint is signed by another key"
+        key.verify(raw[4:], text.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
+        stamp = {"body": entry["body"], "integratedTime": entry["integratedTime"], "logID": entry["logID"],
+                 "logIndex": entry["logIndex"]}
+        key.verify(base64.b64decode(ver["signedEntryTimestamp"], validate=True), _canonical(stamp),
+                   ec.ECDSA(hashes.SHA256()))
+        if payload_hash is not None or verifier_b64 is not None:
+            spec = json.loads(body)["spec"]
+            if payload_hash is not None and spec["payloadHash"]["value"] != payload_hash:
+                return "the entry does not commit to the recorded payload"
+            if verifier_b64 is not None and spec["signatures"][0]["verifier"] != verifier_b64:
+                return "the entry was signed by another key"
+    except InvalidSignature:
+        return "a log signature does not verify"
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, StopIteration, binascii.Error):
+        return "the log response is malformed"
+    return None
+
+
+# --- http -------------------------------------------------------------------------------------------------
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _http(method: str, url: str, body: bytes | None = None) -> tuple[int, bytes]:
+    req = urllib.request.Request(url, data=body, method=method,  # noqa: S310  # nosec B310 scheme checked in _view
+                                 headers={"Content-Type": "application/json", "Accept": "application/json"})
+    try:
+        with _OPENER.open(req, timeout=_TIMEOUT) as r:
+            status, raw = r.status, r.read(_MAX_BODY + 1)
+    except urllib.error.HTTPError as exc:
+        status, raw = exc.code, exc.read(_MAX_BODY + 1)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise _Unreachable(type(exc).__name__) from exc
+    if len(raw) > _MAX_BODY:
+        raise _Failed("the log response is too large")
+    return status, raw
+
+
+def _single(raw: bytes) -> tuple[str, dict]:
+    try:
+        obj = json.loads(raw)
+        (uuid, entry), = obj.items()
+        if isinstance(uuid, str) and isinstance(entry, dict):
+            return uuid, entry
+    except (ValueError, AttributeError):
+        pass
+    raise _Failed("the log answered with an unexpected shape")
+
+
+# --- publish ----------------------------------------------------------------------------------------------
+
+def publish() -> dict:
+    cfg = config()
+    if cfg is None:
+        return {"status": "off"}
+    if not _have_crypto():
+        _warn("witness_unavailable", "witnessing needs the cryptography package", "pip install cryptography")
+        return {"status": "unavailable"}
+    from audit import _tail, append, audit_path
+
+    try:
+        with open(state_dir() / "witness.lock", "a+", encoding="utf-8") as lock:
+            unlock = _flock(lock.fileno(), exclusive=True)
+            try:
+                head, lines = _tail(audit_path())
+                if lines == 0:
+                    return {"status": "nothing"}
+                key = _private_key()
+                pem_b64 = _b64(_public_pem(key))
+                payload = _canonical({"counter": lines, "head": head, "ts": now_ts()})
+                sig = key.sign(_pae(PAYLOAD_TYPE, payload))
+                envelope = json.dumps({"payloadType": PAYLOAD_TYPE, "payload": _b64(payload),
+                                       "signatures": [{"sig": _b64(sig)}]}, separators=(",", ":"))
+                req = {"apiVersion": "0.0.1", "kind": "dsse",
+                       "spec": {"proposedContent": {"envelope": envelope, "verifiers": [pem_b64]}}}
+                status, raw = _http("POST", cfg["url"] + "/api/v1/log/entries", json.dumps(req).encode("utf-8"))
+                if status != 201:
+                    raise _Failed(f"the log answered {status}")
+                uuid, entry = _single(raw)
+                spec = json.loads(base64.b64decode(entry["body"]))["spec"]
+                if spec["payloadHash"]["value"] != hashlib.sha256(payload).hexdigest() \
+                        or spec["signatures"][0]["verifier"] != pem_b64:
+                    raise _Failed("the log entry does not commit to what was sent")
+                rec = {"uuid": uuid, "log_index": entry["logIndex"], "integrated_time": entry["integratedTime"],
+                       "log_id": entry.get("logID"), "head": head, "counter": lines,
+                       "payload_hash": hashlib.sha256(payload).hexdigest(), "verifier": pem_b64,
+                       "url": cfg["url"]}
+                append_jsonl(_records_path(), rec)
+                append("witness_published", {"log_index": entry["logIndex"], "uuid": uuid, "counter": lines})
+                atomic_write(_state_path(), json.dumps({"last_attempt": now_ts(), "last_lines": _tail(audit_path())[1]}))
+                return {"status": "published", "log_index": entry["logIndex"], "uuid": uuid, "counter": lines}
+            finally:
+                unlock()
+    except _Unreachable as exc:
+        _warn("witness_publish_failed", f"the log could not be reached ({exc})", "check witness.url and the network")
+        return {"status": "failed", "reason": "unreachable"}
+    except _Failed as exc:
+        _warn("witness_publish_failed", str(exc), "check witness.url")
+        return {"status": "failed", "reason": str(exc)}
+    except (OSError, ValueError, KeyError, TypeError, binascii.Error) as exc:
+        _warn("witness_publish_failed", f"publishing failed ({type(exc).__name__})", None)
+        return {"status": "failed", "reason": type(exc).__name__}
+
+
+def _warn(category: str, message: str, fix: str | None) -> None:
+    try:
+        from warnings_log import warn_once
+
+        warn_once(category, message, fix=fix)
+    except Exception:  # noqa: BLE001, S110  # a warning must never break the caller
+        pass
+
+
+# --- the Stop hook path -----------------------------------------------------------------------------------
+
+def maybe_publish() -> None:
+    """Called from the Stop hook. Cheap when idle, never raises, never waits on the network."""
+    try:
+        cfg = config()
+        if cfg is None:
+            return
+        st = _state()
+        if now_ts() - int(st.get("last_attempt", 0)) < cfg["interval"]:
+            return
+        from audit import _read_head
+
+        head = _read_head()
+        if head is None or head["lines"] <= int(st.get("last_lines", 0)):
+            return
+        atomic_write(_state_path(), json.dumps({**st, "last_attempt": now_ts()}))
+        _dispatch()
+    except Exception:  # noqa: BLE001, S110  # the gate must never wait on, or fail because of, the witness
+        pass
+
+
+def _dispatch() -> None:
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, __file__, "--publish"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        threading.Thread(target=proc.wait, daemon=True).start()
+    except OSError:
+        pass
+
+
+# --- verify -----------------------------------------------------------------------------------------------
+
+def verify(online: bool = True) -> dict:
+    """status: witnessed | unwitnessed | diverged. Only a log that confirms every checked record is "witnessed"."""
+    v = _view()
+    recs = records()
+    rep: dict = {"status": "unwitnessed", "records": len(recs), "checked": 0, "reasons": [],
+                 "lines_after_last_publish": None}
+    hashes = _chain_hashes()
+    diverged: list[str] = []
+    audited = _audited_uuids()
+    if audited - {r.get("uuid") for r in recs}:
+        diverged.append("a publication recorded in the audit chain is missing from the local records")
+    if not recs:
+        rep["reasons"].append("nothing has been published")
+    for r in recs:
+        c = r["counter"]
+        if c < 1 or c > len(hashes) or hashes[c - 1] != r["head"]:
+            diverged.append(f"line {c} no longer matches the head published as log entry {r.get('log_index')}")
+    if recs:
+        rep["lines_after_last_publish"] = max(0, len(hashes) - max(r["counter"] for r in recs))
+    try:
+        from audit import verify_chain
+
+        if not verify_chain()["ok"]:
+            rep["reasons"].append("the audit chain fails its own check")
+    except Exception:  # noqa: BLE001
+        rep["reasons"].append("the audit chain could not be read")
+
+    confirmed = 0
+    if recs and not diverged:
+        if not online or not v["egress"]:
+            rep["reasons"].append("not checked against the log (offline or egress blocked)")
+        elif not v["url_ok"] or not v["log_id"]:
+            rep["reasons"].append("no pinned log id for this url; set witness.log_id")
+        elif not _have_crypto():
+            rep["reasons"].append("checking the log needs the cryptography package")
+        else:
+            confirmed = _check_log(v, recs, rep, diverged)
+    if diverged:
+        rep["status"] = "diverged"
+        rep["reasons"] = diverged + rep["reasons"]
+    elif recs and confirmed == rep["checked"] and rep["checked"] > 0 and not rep["reasons"]:
+        rep["status"] = "witnessed"
+    return rep
+
+
+def _audited_uuids() -> set:
+    from audit import audit_path
+
+    out = set()
+    try:
+        for line in audit_path().read_text(encoding="utf-8", errors="replace").split("\n"):
+            if '"witness_published"' in line:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("event") == "witness_published" and isinstance((rec.get("details") or {}).get("uuid"), str):
+                    out.add(rec["details"]["uuid"])
+    except OSError:
+        pass
+    return out
+
+
+def _check_log(v: dict, recs: list[dict], rep: dict, diverged: list[str]) -> int:
+    try:
+        status, pem = _http("GET", v["url"] + "/api/v1/log/publicKey")
+        if status != 200:
+            rep["reasons"].append("the log did not give its public key")
+            return 0
+        confirmed = 0
+        for r in recs[-VERIFY_LIMIT:]:
+            status, raw = _http("GET", f"{v['url']}/api/v1/log/entries/{r['uuid']}")
+            if status == 404:
+                diverged.append(f"the log has no entry {r.get('log_index')}")
+                continue
+            if status != 200:
+                rep["reasons"].append("the log did not return an entry")
+                continue
+            rep["checked"] += 1
+            _, entry = _single(raw)
+            why = verify_entry(entry, pem, v["log_id"], r.get("payload_hash"), r.get("verifier"))
+            if why:
+                rep["reasons"].append(why)
+            else:
+                confirmed += 1
+        return confirmed
+    except _Unreachable:
+        rep["reasons"].append("the log could not be reached")
+    except _Failed as exc:
+        rep["reasons"].append(str(exc))
+    return 0
+
+
+def doctor_line() -> str:
+    v = _view()
+    if not v["enabled"]:
+        return "audit witness       : off (opt-in; see docs/security.md)"
+    if not v["egress"]:
+        return "audit witness       : BLOCKED by zerotrust network.egress_allowed=false"
+    return f"audit witness       : on ({len(records())} published; `python3 lib/cli.py witness verify` checks them)"
+
+
+def status_lines() -> list[str]:
+    v = _view()
+    recs = records()
+    state = "on" if v["enabled"] else "off"
+    if v["enabled"] and not v["egress"]:
+        state = "blocked by zerotrust network.egress_allowed=false"
+    out = [f"witness: {state}", f"published: {len(recs)}"]
+    if recs:
+        out.append(f"last: counter {recs[-1]['counter']}, log entry {recs[-1].get('log_index')}")
+    return out
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--publish":
+        try:
+            publish()
+        except Exception:  # noqa: BLE001, S110  # detached child: nobody is waiting
+            pass

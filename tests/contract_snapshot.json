@@ -42,7 +42,11 @@
     "telemetry.gh_pr_check": "bool",
     "transcript.max_bytes": "int",
     "transcript.restrict_to_claude_projects": "bool",
-    "update_check.enabled": "bool"
+    "update_check.enabled": "bool",
+    "witness.enabled": "bool",
+    "witness.interval_seconds": "int",
+    "witness.log_id": "string",
+    "witness.url": "string"
   },
   "hook_events": [
     [

@@ -146,7 +146,7 @@ Under the zerotrust preset, SessionStart also runs this check and fails closed: 
 PYTHONPATH="${CLAUDE_PLUGIN_ROOT}/lib" python3 "${CLAUDE_PLUGIN_ROOT}/lib/integrity.py" --audit-rotate
 ```
 
-This moves the bad log to `audit.jsonl.broken-<ts>` and starts a fresh chain whose first line (`audit_rotated`) records the old log's last hash and line count. The check is local tamper-evidence, not attestation: anyone who can edit both `audit.jsonl` and `audit.head` can still rewrite history.
+This moves the bad log to `audit.jsonl.broken-<ts>` and starts a fresh chain whose first line (`audit_rotated`) records the old log's last hash and line count. The check is local tamper-evidence, not attestation: anyone who can edit both `audit.jsonl` and `audit.head` can still rewrite history. The opt-in [witnessed audit head](security.md#witnessed-audit-head-opt-in) anchors the head outside the machine. Zerotrust keeps it off.
 
 ### Size limits
 
