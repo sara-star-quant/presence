@@ -13,7 +13,7 @@ encrypted data, and the sealed metadata lists which ones did.
 
 Excluded from snapshots (per-machine cache only):
   .python_bin, .python_version_ok, .integrity-blocked, .unlock-*, logs/.warned-*,
-  witness.key, witness.lock, witness.state.json
+  .unlocked, witness.key, witness.lock, witness.state.json
 
 Included:
   projects/<repo_id>/{model.md,last_seen}, events/<repo_id>/pending.jsonl,
@@ -65,6 +65,7 @@ _EXCLUDE_PATTERNS = (
     "witness.key",  # the audit witness key is per install; a copy on another machine would share it
     "witness.lock",
     "witness.state.json",
+    ".unlocked",  # the settings unlock marker; a restored one could keep zerotrust settings writable
 )
 
 
@@ -76,7 +77,9 @@ def _is_excluded(rel_posix: str) -> bool:
     """Return True iff rel_posix matches any exclusion pattern."""
     for pat in _EXCLUDE_PATTERNS:
         # Match either the full path or just the basename.
-        if fnmatch.fnmatch(rel_posix, pat) or fnmatch.fnmatch(Path(rel_posix).name, pat):
+        # Case-folded: macOS and Windows file systems treat Witness.Key and witness.key as one file.
+        if fnmatch.fnmatchcase(rel_posix.casefold(), pat.casefold()) \
+                or fnmatch.fnmatchcase(Path(rel_posix).name.casefold(), pat.casefold()):
             return True
     return False
 
