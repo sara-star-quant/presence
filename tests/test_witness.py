@@ -779,3 +779,14 @@ def test_verify_also_names_the_newest_checked_publication(wit, log):
     rep = witness.verify()
     assert rep["latest"]["counter"] == 6
     assert rep["since"]["counter"] == 3
+
+
+def test_a_replaced_shorter_chain_is_published_not_ignored(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit, 3)
+    (state / "witness.state.json").write_text(json.dumps({"last_attempt": 0, "last_lines": 50}), encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(witness, "_dispatch", lambda: calls.append(1))
+    witness.maybe_publish()
+    assert calls == [1]
