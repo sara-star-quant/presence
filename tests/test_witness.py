@@ -620,3 +620,162 @@ def test_cli_witness_publish_respects_the_opt_in(wit, log, capsys):
     importlib.reload(cli)
     assert cli.run_witness("publish") == 1
     assert log.posts == []
+
+
+# --- review findings, reproduced red first ---------------------------------------------------------------
+
+def _rewrite_chain_from(audit, index, details):
+    path = audit.audit_path()
+    lines = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    lines[index]["details"] = details
+    prev = lines[index - 1]["hash"] if index else audit.GENESIS_HASH
+    for rec in lines[index:]:
+        rec["prev_hash"] = prev
+        body = {k: v for k, v in rec.items() if k != "hash"}
+        rec["hash"] = hashlib.sha256(prev.encode() + audit._canonical(body)).hexdigest()
+        prev = rec["hash"]
+    path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in lines), encoding="utf-8")
+    audit._write_head(len(lines), prev)
+    return [r["hash"] for r in lines]
+
+
+def test_editing_the_recorded_head_to_match_a_rewritten_chain_is_diverged(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit, 4)
+    witness.publish()
+    new_hashes = _rewrite_chain_from(audit, 1, {"i": "rewritten"})
+    recs = witness.records()
+    recs[0]["head"] = new_hashes[recs[0]["counter"] - 1]  # the agent also fixes up its own record
+    (state / "witness.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+    assert audit.verify_chain()["ok"]
+    assert witness.verify()["status"] == "diverged"
+
+
+def test_a_record_missing_its_timestamp_or_key_is_never_witnessed(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.publish()
+    recs = witness.records()
+    del recs[0]["ts"]
+    (state / "witness.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+    assert witness.verify()["status"] != "witnessed"
+
+
+def test_verify_says_when_witnessing_began(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit, 3)
+    witness.publish()
+    _seed(audit, 2)
+    witness.publish()
+    rep = witness.verify()
+    assert rep["status"] == "witnessed"
+    assert rep["since"]["counter"] == 3
+    assert isinstance(rep["since"]["integrated_time"], int)
+
+
+def test_dropping_the_older_publications_shows_up_as_a_later_start(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit, 3)
+    witness.publish()
+    _seed(audit, 2)
+    witness.publish()
+    rest = witness.records()[1:]
+    (state / "witness.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rest), encoding="utf-8")
+    rep = witness.verify()
+    assert rep["status"] == "diverged"  # the audit chain still names the dropped publication
+
+
+def test_snapshots_never_carry_the_witness_key(wit, log, tmp_path):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.publish()
+    assert (state / "witness.key").exists()
+    import tarfile
+
+    import snapshot
+    importlib.reload(snapshot)
+    out = tmp_path / "snap.tar.gz"
+    snapshot.snapshot(out)
+    with tarfile.open(out) as tf:
+        names = {m.name for m in tf.getmembers()}
+    assert "witness.key" not in names
+    assert "witness.lock" not in names
+    assert "witness.state.json" not in names
+    assert "witness.jsonl" in names  # the publication records may travel; the key may not
+
+
+def test_a_log_that_drips_bytes_cannot_hold_a_request_past_the_deadline(wit, monkeypatch):
+    witness, audit, configure, state = wit
+
+    class Drip(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            for _ in range(1000):
+                try:
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                except OSError:
+                    return
+                time.sleep(0.3)
+
+    srv = HTTPServer(("127.0.0.1", 0), Drip)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(witness, "_TIMEOUT", 1.0)
+        monkeypatch.setattr(witness, "_TOTAL", 2.0)
+        t0 = time.time()
+        with pytest.raises(witness._Unreachable):
+            witness._http("GET", f"http://127.0.0.1:{srv.server_address[1]}/x")
+        assert time.time() - t0 < 6
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_a_second_publisher_does_not_queue_behind_the_first(wit, log):
+    import fcntl
+
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    with open(state / "witness.lock", "a+", encoding="utf-8") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+        t0 = time.time()
+        assert witness.publish()["status"] == "busy"
+        assert time.time() - t0 < 3
+    assert log.posts == []
+
+
+def test_a_non_object_witness_setting_does_not_crash_the_cli(wit, capsys):
+    witness, audit, configure, state = wit
+    (state / "settings.json").write_text(json.dumps({"overrides": {"witness": "on"}}), encoding="utf-8")
+    import _common
+    importlib.reload(_common)
+    importlib.reload(witness)
+    import cli
+    importlib.reload(cli)
+    assert cli.run_witness("status") == 0
+    assert cli.run_witness("verify") == 1
+    assert "unwitnessed" in capsys.readouterr().out
+
+
+def test_verify_also_names_the_newest_checked_publication(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit, 3)
+    witness.publish()
+    _seed(audit, 2)
+    witness.publish()
+    rep = witness.verify()
+    assert rep["latest"]["counter"] == 6
+    assert rep["since"]["counter"] == 3

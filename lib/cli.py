@@ -130,7 +130,11 @@ def run_witness(action: str) -> int:
         return 0 if res["status"] in ("published", "nothing") else 1
     rep = witness.verify()
     why = "; ".join(rep["reasons"])
+    since = rep.get("since")
     sys.stdout.write(f"{rep['status']}: {rep['checked']} of {rep['records']} publication(s) checked against the log"
+                     + (f"; earliest checked covers up to line {since['counter']} (log time {since['integrated_time']})"
+                        f", newest line {rep['latest']['counter']} (log time {rep['latest']['integrated_time']})"
+                        if since else "")
                      + (f"; {why}" if why else "") + "\n")
     return 0 if rep["status"] == "witnessed" else 1
 

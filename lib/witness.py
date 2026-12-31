@@ -26,15 +26,17 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import json
+import signal
 import subprocess
 import sys
 import threading
 import urllib.error
 import urllib.request
 
-from _common import _flock, append_jsonl, atomic_write, now_ts, settings, state_dir
+from _common import append_jsonl, atomic_write, now_ts, settings, state_dir
 
 DEFAULT_URL = "https://rekor.sigstore.dev"
 PUBLIC_LOG_ID = "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d"
@@ -43,7 +45,12 @@ DEFAULT_INTERVAL = 3600
 MIN_INTERVAL = 900
 VERIFY_LIMIT = 50  # newest publications checked against the log per run
 _TIMEOUT = 10.0
+_TOTAL = 30.0  # wall-clock cap per request: a log that drips bytes cannot hold the lock for days
 _MAX_BODY = 1_000_000
+
+
+_NO_COMMIT = "the entry does not commit to the recorded payload"
+_OTHER_KEY = "the entry was signed by another key"
 
 
 class _Unreachable(Exception):
@@ -69,7 +76,8 @@ def _view() -> dict:
     from notify import _allowed_url
 
     cfg = settings()
-    w = cfg.get("witness") or {}
+    w = cfg.get("witness")
+    w = w if isinstance(w, dict) else {}
     url = w.get("url") or DEFAULT_URL
     log_id = w.get("log_id")
     if not (isinstance(log_id, str) and len(log_id) == 64):
@@ -259,9 +267,9 @@ def verify_entry(entry: dict, log_key_pem: bytes, log_id: str, payload_hash: str
         if payload_hash is not None or verifier_b64 is not None:
             spec = json.loads(body)["spec"]
             if payload_hash is not None and spec["payloadHash"]["value"] != payload_hash:
-                return "the entry does not commit to the recorded payload"
+                return _NO_COMMIT
             if verifier_b64 is not None and spec["signatures"][0]["verifier"] != verifier_b64:
-                return "the entry was signed by another key"
+                return _OTHER_KEY
     except InvalidSignature:
         return "a log signature does not verify"
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, StopIteration, binascii.Error):
@@ -279,15 +287,37 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+@contextlib.contextmanager
+def _deadline(seconds: float):
+    """Raise TimeoutError after `seconds` of wall clock. Uses SIGALRM, so it only arms in the main thread of a
+    process that has it; the detached child and the CLI both qualify, and elsewhere the per-read timeout still applies."""
+    try:
+        def _fire(signum, frame):
+            raise TimeoutError("deadline")
+
+        old = signal.signal(signal.SIGALRM, _fire)
+    except (AttributeError, ValueError):
+        yield
+        return
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
 def _http(method: str, url: str, body: bytes | None = None) -> tuple[int, bytes]:
     req = urllib.request.Request(url, data=body, method=method,  # noqa: S310  # nosec B310 scheme checked in _view
                                  headers={"Content-Type": "application/json", "Accept": "application/json"})
     try:
-        with _OPENER.open(req, timeout=_TIMEOUT) as r:
-            status, raw = r.status, r.read(_MAX_BODY + 1)
-    except urllib.error.HTTPError as exc:
-        status, raw = exc.code, exc.read(_MAX_BODY + 1)
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+        with _deadline(_TOTAL):
+            try:
+                with _OPENER.open(req, timeout=_TIMEOUT) as r:
+                    status, raw = r.status, r.read(_MAX_BODY + 1)
+            except urllib.error.HTTPError as exc:
+                status, raw = exc.code, exc.read(_MAX_BODY + 1)
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError) as exc:
         raise _Unreachable(type(exc).__name__) from exc
     if len(raw) > _MAX_BODY:
         raise _Failed("the log response is too large")
@@ -318,14 +348,17 @@ def publish() -> dict:
 
     try:
         with open(state_dir() / "witness.lock", "a+", encoding="utf-8") as lock:
-            unlock = _flock(lock.fileno(), exclusive=True)
+            unlock = _try_lock(lock.fileno())
+            if unlock is None:
+                return {"status": "busy"}
             try:
                 head, lines = _tail(audit_path())
                 if lines == 0:
                     return {"status": "nothing"}
                 key = _private_key()
                 pem_b64 = _b64(_public_pem(key))
-                payload = _canonical({"counter": lines, "head": head, "ts": now_ts()})
+                ts = now_ts()
+                payload = _canonical({"counter": lines, "head": head, "ts": ts})
                 sig = key.sign(_pae(PAYLOAD_TYPE, payload))
                 envelope = json.dumps({"payloadType": PAYLOAD_TYPE, "payload": _b64(payload),
                                        "signatures": [{"sig": _b64(sig)}]}, separators=(",", ":"))
@@ -340,9 +373,8 @@ def publish() -> dict:
                         or spec["signatures"][0]["verifier"] != pem_b64:
                     raise _Failed("the log entry does not commit to what was sent")
                 rec = {"uuid": uuid, "log_index": entry["logIndex"], "integrated_time": entry["integratedTime"],
-                       "log_id": entry.get("logID"), "head": head, "counter": lines,
-                       "payload_hash": hashlib.sha256(payload).hexdigest(), "verifier": pem_b64,
-                       "url": cfg["url"]}
+                       "log_id": entry.get("logID"), "head": head, "counter": lines, "ts": ts,
+                       "verifier": pem_b64, "url": cfg["url"]}
                 append_jsonl(_records_path(), rec)
                 append("witness_published", {"log_index": entry["logIndex"], "uuid": uuid, "counter": lines})
                 atomic_write(_state_path(), json.dumps({"last_attempt": now_ts(), "last_lines": _tail(audit_path())[1]}))
@@ -360,6 +392,19 @@ def publish() -> dict:
         return {"status": "failed", "reason": type(exc).__name__}
 
 
+def _try_lock(fd: int):
+    """An exclusive lock without waiting, or None when another publisher holds it."""
+    try:
+        import fcntl
+    except ImportError:
+        return lambda: None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    return lambda: fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def _warn(category: str, message: str, fix: str | None) -> None:
     try:
         from warnings_log import warn_once
@@ -374,6 +419,9 @@ def _warn(category: str, message: str, fix: str | None) -> None:
 def maybe_publish() -> None:
     """Called from the Stop hook. Cheap when idle, never raises, never waits on the network."""
     try:
+        w = settings().get("witness")
+        if not (isinstance(w, dict) and w.get("enabled") is True):
+            return  # the default: no import, no file read
         cfg = config()
         if cfg is None:
             return
@@ -410,7 +458,7 @@ def verify(online: bool = True) -> dict:
     v = _view()
     recs = records()
     rep: dict = {"status": "unwitnessed", "records": len(recs), "checked": 0, "reasons": [],
-                 "lines_after_last_publish": None}
+                 "lines_after_last_publish": None, "since": None, "latest": None}
     hashes = _chain_hashes()
     diverged: list[str] = []
     audited = _audited_uuids()
@@ -468,6 +516,13 @@ def _audited_uuids() -> set:
     return out
 
 
+def _payload_hash(r: dict) -> str | None:
+    """The payload hash the record claims, rebuilt from its own fields so editing any one of them breaks it."""
+    if not (isinstance(r.get("ts"), int) and isinstance(r.get("verifier"), str)):
+        return None
+    return hashlib.sha256(_canonical({"counter": r["counter"], "head": r["head"], "ts": r["ts"]})).hexdigest()
+
+
 def _check_log(v: dict, recs: list[dict], rep: dict, diverged: list[str]) -> int:
     try:
         status, pem = _http("GET", v["url"] + "/api/v1/log/publicKey")
@@ -485,11 +540,20 @@ def _check_log(v: dict, recs: list[dict], rep: dict, diverged: list[str]) -> int
                 continue
             rep["checked"] += 1
             _, entry = _single(raw)
-            why = verify_entry(entry, pem, v["log_id"], r.get("payload_hash"), r.get("verifier"))
-            if why:
+            ph = _payload_hash(r)
+            why = "a publication record is incomplete" if ph is None else verify_entry(
+                entry, pem, v["log_id"], ph, r["verifier"])
+            if why in (_NO_COMMIT, _OTHER_KEY):
+                diverged.append(f"{why} (log entry {r.get('log_index')})")
+            elif why:
                 rep["reasons"].append(why)
             else:
                 confirmed += 1
+                at = {"counter": r["counter"], "integrated_time": entry["integratedTime"]}
+                if rep["since"] is None or at["counter"] < rep["since"]["counter"]:
+                    rep["since"] = at
+                if rep["latest"] is None or at["counter"] > rep["latest"]["counter"]:
+                    rep["latest"] = at
         return confirmed
     except _Unreachable:
         rep["reasons"].append("the log could not be reached")

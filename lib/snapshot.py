@@ -12,7 +12,8 @@ ciphertext of the tar.gz, with everything before the ciphertext as AAD. Only
 encrypted data, and the sealed metadata lists which ones did.
 
 Excluded from snapshots (per-machine cache only):
-  .python_bin, .python_version_ok, .integrity-blocked, .unlock-*, logs/.warned-*
+  .python_bin, .python_version_ok, .integrity-blocked, .unlock-*, logs/.warned-*,
+  witness.key, witness.lock, witness.state.json
 
 Included:
   projects/<repo_id>/{model.md,last_seen}, events/<repo_id>/pending.jsonl,
@@ -61,6 +62,9 @@ _EXCLUDE_PATTERNS = (
     "unlock-*",
     ".unlock-*",
     "logs/.warned-*",
+    "witness.key",  # the audit witness key is per install; a copy on another machine would share it
+    "witness.lock",
+    "witness.state.json",
 )
 
 
