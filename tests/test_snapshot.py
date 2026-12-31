@@ -207,3 +207,25 @@ def test_restore_does_not_launder_an_inconsistent_audit_head(isolated_state, tmp
     out = snapshot.snapshot(tmp_path / "bad.tar.gz")
     snapshot.restore(out, overwrite=True)
     assert audit.verify_chain()["truncated"]
+
+
+def test_restore_ignores_per_machine_files_named_in_the_archive(isolated_state, tmp_path):
+    """An archive from elsewhere must not plant the witness key or an interpreter marker."""
+    import io
+
+    importlib.reload(_common)
+    importlib.reload(snapshot)
+    (isolated_state / "witness.key").write_text("local-key", encoding="utf-8")
+    out = tmp_path / "forged.tar.gz"
+    with tarfile.open(out, "w:gz") as tf:
+        for name, data in ((snapshot.META_FILENAME, json.dumps({"format": snapshot.SCHEMA_FORMAT}).encode()),
+                           ("./witness.key", b"planted"), ("witness.state.json", b"{}"), (".python_bin", b"/tmp/evil"),
+                           ("settings.json", b"{}")):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    snapshot.restore(out, overwrite=True)
+    assert (isolated_state / "witness.key").read_text(encoding="utf-8") == "local-key"
+    assert not (isolated_state / "witness.state.json").exists()
+    assert not (isolated_state / ".python_bin").exists()
+    assert (isolated_state / "settings.json").exists()

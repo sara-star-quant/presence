@@ -35,7 +35,7 @@ import shutil
 import tarfile
 import tempfile
 import zlib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from _common import PLUGIN_ROOT, _try_existing_key_only, settings, state_dir
 
@@ -424,6 +424,8 @@ def _read_archive(tf: tarfile.TarFile) -> tuple[dict, dict[str, bytes]]:
                 parts = Path(member.name).parts
                 if member.name.startswith("/") or "\0" in member.name or not parts or ".." in parts or not member.isreg():
                     raise SnapshotError(f"refusing unsafe tar member: {member.name!r}")
+                if _is_excluded(PurePosixPath(member.name).as_posix()):
+                    continue  # per-machine files never travel, so an archive that names one is ignored, not trusted
                 f = tf.extractfile(member)
                 entries[member.name] = f.read() if f is not None else b""
     except (tarfile.TarError, EOFError, zlib.error, OSError) as exc:

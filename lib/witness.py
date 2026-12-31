@@ -430,8 +430,8 @@ def maybe_publish() -> None:
             return
         from audit import _read_head
 
-        head = _read_head()
-        if head is None or head["lines"] <= int(st.get("last_lines", 0)):
+        head = _read_head()  # a count that differs either way is new content: a restore can shorten the chain
+        if head is None or head["lines"] == int(st.get("last_lines", 0)):
             return
         atomic_write(_state_path(), json.dumps({**st, "last_attempt": now_ts()}))
         _dispatch()
