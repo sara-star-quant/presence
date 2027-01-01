@@ -219,7 +219,7 @@ def test_restore_ignores_per_machine_files_named_in_the_archive(isolated_state, 
     out = tmp_path / "forged.tar.gz"
     with tarfile.open(out, "w:gz") as tf:
         for name, data in ((snapshot.META_FILENAME, json.dumps({"format": snapshot.SCHEMA_FORMAT}).encode()),
-                           ("./witness.key", b"planted"), ("Witness.Key", b"planted"), ("witness.state.json", b"{}"),
+                           ("./witness.key", b"planted"), ("Witness.Key", b"planted"), ("witness.key.42.tmp", b"planted"), ("witness.state.json", b"{}"),
                            (".python_bin", b"/tmp/evil"), (".PYTHON_BIN", b"/tmp/evil"), (".unlocked", b"9999999999"),
                            ("settings.json", b"{}")):
             info = tarfile.TarInfo(name)
@@ -229,6 +229,6 @@ def test_restore_ignores_per_machine_files_named_in_the_archive(isolated_state, 
     assert (isolated_state / "witness.key").read_text(encoding="utf-8") == "local-key"
     assert not (isolated_state / "witness.state.json").exists()
     names = {p.name.casefold() for p in isolated_state.iterdir()}
-    assert not names & {".python_bin", ".unlocked", "witness.state.json"}
+    assert not names & {".python_bin", ".unlocked", "witness.state.json", "witness.key.42.tmp"}
     assert sorted(p.name for p in isolated_state.iterdir() if p.name.casefold() == "witness.key") == ["witness.key"]
     assert (isolated_state / "settings.json").exists()
