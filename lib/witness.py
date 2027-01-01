@@ -316,7 +316,8 @@ def _http(method: str, url: str, body: bytes | None = None) -> tuple[int, bytes]
                 with _OPENER.open(req, timeout=_TIMEOUT) as r:
                     status, raw = r.status, r.read(_MAX_BODY + 1)
             except urllib.error.HTTPError as exc:
-                status, raw = exc.code, exc.read(_MAX_BODY + 1)
+                with contextlib.closing(exc):
+                    status, raw = exc.code, exc.read(_MAX_BODY + 1)
     except (urllib.error.URLError, OSError, ValueError, TimeoutError) as exc:
         raise _Unreachable(type(exc).__name__) from exc
     if len(raw) > _MAX_BODY:
