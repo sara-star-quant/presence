@@ -22,7 +22,7 @@ import pytest
 cryptography = pytest.importorskip("cryptography")
 from cryptography.hazmat.primitives import hashes, serialization  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric import ec  # noqa: E402
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "fixtures" / "rekor"
 DASH = chr(0x2014)
@@ -79,6 +79,8 @@ class FakeLog:
         self.leaves: list[bytes] = []
         self.entries: dict[str, dict] = {}
         self.posts: list[dict] = []
+        self.queries: list[dict] = []
+        self.by_key: dict[str, list[str]] = {}
         self.mode = "ok"  # ok | error | gone
         self.srv = HTTPServer(("127.0.0.1", 0), self._handler())
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
@@ -132,6 +134,7 @@ class FakeLog:
         self.entries[uuid] = {"body": base64.b64encode(body).decode(), "integratedTime": int(time.time()),
                               "logIndex": len(self.leaves)}
         self.leaves.append(leaf)
+        self.by_key.setdefault(hashlib.sha256(base64.b64decode(pc["verifiers"][0])).hexdigest(), []).append(uuid)
         return uuid
 
     def _handler(self):
@@ -150,6 +153,10 @@ class FakeLog:
 
             def do_POST(self):
                 req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path == "/api/v1/index/retrieve":
+                    log.queries.append(req)
+                    self._send(200, log.by_key.get(str(req.get("hash", "")).removeprefix("sha256:"), []))
+                    return
                 log.posts.append(req)
                 if log.mode == "error":
                     self._send(500, {"message": "boom"})
@@ -954,3 +961,352 @@ def test_a_line_another_process_appends_during_publish_is_not_marked_published(w
     assert witness.publish()["status"] == "published"
     last = json.loads((state / "witness.state.json").read_text(encoding="utf-8"))["last_lines"]
     assert last < audit._tail(audit.audit_path())[1]
+
+
+# --- lookup of the log's entries by install key --------------------------------------------------------------
+
+def _truncate_to(audit, state, keep_lines, keep_records):
+    """What an agent does to hide the newest work: cut the chain tail and the publication records together."""
+    lines = audit.audit_path().read_text(encoding="utf-8").splitlines()[:keep_lines]
+    audit.audit_path().write_text("".join(x + "\n" for x in lines), encoding="utf-8")
+    audit._write_head(len(lines), json.loads(lines[-1])["hash"])
+    recs = (state / "witness.jsonl").read_text(encoding="utf-8").splitlines()[:keep_records]
+    (state / "witness.jsonl").write_text("".join(x + "\n" for x in recs), encoding="utf-8")
+
+
+def _two_publications(witness, audit):
+    _seed(audit, 3)
+    witness.publish()
+    first = len(audit.audit_path().read_text(encoding="utf-8").splitlines())
+    _seed(audit, 2)
+    witness.publish()
+    return first
+
+
+def test_dropping_the_newest_records_with_the_chain_tail_is_diverged(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    first = _two_publications(witness, audit)
+    _truncate_to(audit, state, first, 1)
+    assert audit.verify_chain()["ok"]
+    rep = witness.verify()
+    assert rep["status"] == "diverged"
+    assert any("lack" in r for r in rep["reasons"])
+
+
+def test_an_untouched_install_still_verifies_as_witnessed_with_the_lookup(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    assert witness.verify()["status"] == "witnessed"
+
+
+def test_the_lookup_sends_only_the_hash_of_the_public_key(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    witness.verify()
+    pem = base64.b64decode(witness.records()[0]["verifier"])
+    assert log.queries == [{"hash": "sha256:" + hashlib.sha256(pem).hexdigest()}]
+    assert witness.fingerprint() == hashlib.sha256(pem).hexdigest()
+
+
+def test_a_wiped_install_is_diverged_against_a_pinned_key(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    pin = witness.fingerprint()
+    for name in ("witness.jsonl", "witness.key", "witness.state.json"):
+        (state / name).unlink()
+    audit.audit_path().unlink()
+    assert witness.verify()["status"] == "unwitnessed"  # a fresh install looks new without the pin
+    rep = witness.verify(pin=pin)
+    assert rep["status"] == "diverged"
+
+
+def test_a_fresh_key_is_diverged_against_the_pin(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    pin = witness.fingerprint()
+    (state / "witness.key").unlink()
+    (state / "witness.jsonl").unlink()
+    _seed(audit, 1)
+    witness.publish()  # republished under a fresh key
+    rep = witness.verify(pin=pin)
+    assert rep["status"] == "diverged"
+    assert any("pinned" in r for r in rep["reasons"])
+
+
+def test_the_pin_must_be_a_sha256_hex_digest(wit):
+    witness = wit[0]
+    good = "ab" * 32
+    assert witness.parse_pin(good) == good
+    assert witness.parse_pin("sha256:" + good.upper()) == good
+    for bad in ("", "abc", "zz" * 32, good + "00"):
+        assert witness.parse_pin(bad) is None
+
+
+def test_a_publish_whose_reply_was_lost_is_not_a_tamper_alarm(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    _seed(audit, 1)
+    real = witness._single
+
+    def lost(raw):
+        raise witness._Failed("reply lost")
+    monkeypatch.setattr(witness, "_single", lost)
+    assert witness.publish()["status"] == "failed"  # the log took the entry, we never saw the answer
+    monkeypatch.setattr(witness, "_single", real)
+    assert len(log.entries) == 3
+    assert witness.verify()["status"] == "witnessed"
+
+
+def _foreign_entry(log):
+    """An entry in the log signed by a key that is not ours."""
+    key = Ed25519PrivateKey.generate()
+    pem = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    payload = b'{"counter":1,"head":"x","ts":1}'
+    t = b"application/vnd.presence.audit-head.v1+json"
+    sig = key.sign(b"DSSEv1 %d %s %d %s" % (len(t), t, len(payload), payload))
+    env = json.dumps({"payloadType": t.decode(), "payload": base64.b64encode(payload).decode(),
+                      "signatures": [{"sig": base64.b64encode(sig).decode()}]})
+    return log.add({"spec": {"proposedContent": {"envelope": env, "verifiers": [base64.b64encode(pem).decode()]}}})
+
+
+def test_a_listing_with_another_keys_entry_is_skipped(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    fp = witness.fingerprint()
+    log.by_key[fp] = log.by_key[fp] + [_foreign_entry(log)]
+    assert witness.verify()["status"] == "witnessed"
+
+
+def test_foreign_entries_cannot_crowd_out_a_dropped_one(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    monkeypatch.setattr(witness, "VERIFY_LIMIT", 2)
+    first = _two_publications(witness, audit)
+    fp = witness.fingerprint()
+    dropped = log.by_key[fp][-1]
+    _truncate_to(audit, state, first, 1)
+    log.by_key[fp] = log.by_key[fp] + [_foreign_entry(log) for _ in range(5)]  # newest in the listing
+    assert dropped in log.by_key[fp]
+    assert witness.verify()["status"] == "diverged"
+
+
+def test_a_listing_with_an_entry_the_log_does_not_have_is_not_a_tamper_alarm(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    fp = witness.fingerprint()
+    log.by_key[fp] = log.by_key[fp] + ["0123456789abcdef" + "00" * 32]
+    assert witness.verify()["status"] == "unwitnessed"
+
+
+def test_an_oversized_listing_is_unwitnessed_not_trusted(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    monkeypatch.setattr(witness, "INDEX_LIMIT", 1)
+    rep = witness.verify()
+    assert rep["status"] == "unwitnessed"
+    assert any("too many" in r for r in rep["reasons"])
+
+
+def test_cli_status_shows_the_key_fingerprint_and_verify_takes_a_pin(wit, log, capsys, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    monkeypatch.setattr(witness, "DEFAULT_URL", log.url)  # stand in for the public log
+    monkeypatch.setattr(witness, "PUBLIC_LOG_ID", log.log_id)
+    _two_publications(witness, audit)
+    import cli
+    importlib.reload(cli)
+    capsys.readouterr()
+    assert cli.run_witness("status") == 0
+    out = capsys.readouterr().out
+    fp = witness.fingerprint()
+    assert f"key: sha256:{fp}" in out
+    assert cli.run_witness("verify", key=fp) == 0
+    assert cli.run_witness("verify", key="nonsense") == 2
+
+
+def test_the_lookup_cap_fits_under_the_response_size_limit(wit):
+    witness = wit[0]
+    assert witness.INDEX_LIMIT * 84 < witness._MAX_BODY  # an 80 hex uuid, two quotes and a comma
+
+
+def test_status_warns_before_the_lookup_cap(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    assert not any("lookup stops" in x for x in witness.status_lines())
+    monkeypatch.setattr(witness, "INDEX_LIMIT", 2)
+    assert any("lookup stops" in x for x in witness.status_lines())
+
+
+def test_planting_a_pending_hash_cannot_hide_dropped_records(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    first = _two_publications(witness, audit)
+    dropped = list(log.entries.values())[-1]
+    spec = json.loads(base64.b64decode(dropped["body"]))["spec"]
+    _truncate_to(audit, state, first, 1)
+    st = json.loads((state / "witness.state.json").read_text(encoding="utf-8"))
+    st["pending"] = [spec["payloadHash"]["value"]]  # the hash is public in the log
+    (state / "witness.state.json").write_text(json.dumps(st), encoding="utf-8")
+    assert witness.verify()["status"] == "diverged"
+
+
+def test_an_excused_interrupted_publish_is_reported(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    _seed(audit, 1)
+    monkeypatch.setattr(witness, "_single", lambda raw: (_ for _ in ()).throw(witness._Failed("reply lost")))
+    witness.publish()
+    monkeypatch.undo()
+    rep = witness.verify()
+    assert rep["status"] == "witnessed"
+    assert rep["interrupted"] == 1
+
+
+def test_planting_an_old_looking_record_cannot_hide_a_dropped_entry(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    monkeypatch.setattr(witness, "VERIFY_LIMIT", 1)  # only the newest record is checked against the log
+    _seed(audit, 3)
+    witness.publish()
+    _seed(audit, 2)
+    witness.publish()
+    cut = len(audit.audit_path().read_text(encoding="utf-8").splitlines())
+    _seed(audit, 2)
+    witness.publish()
+    dropped = witness.records()[-1]
+    _truncate_to(audit, state, cut, 2)
+    recs = witness.records()
+    hashes = witness._chain_hashes()
+    fake = {**recs[0], "uuid": dropped["uuid"], "counter": 2, "head": hashes[1]}  # an old line, the dropped entry's uuid
+    lines = [json.dumps(x, separators=(",", ":")) for x in (recs[0], fake, recs[1])]
+    (state / "witness.jsonl").write_text("".join(x + "\n" for x in lines), encoding="utf-8")
+    assert witness.verify()["status"] == "diverged"
+
+
+def test_verify_names_the_log_it_used_and_a_pin_does_not_vouch_for_another_log(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    rep = witness.verify(pin=witness.fingerprint())
+    assert rep["log"] == {"url": log.url, "id": log.log_id}
+    assert rep["status"] == "unwitnessed"
+    assert any("other than the public one" in r for r in rep["reasons"])
+
+
+def test_a_forged_audit_line_cannot_excuse_a_dropped_entry(wit, log, monkeypatch):
+    """Claimed bypass: name the dropped uuid in an audit line below the newest confirmed head."""
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    monkeypatch.setattr(witness, "VERIFY_LIMIT", 1)
+    _seed(audit, 3)
+    witness.publish()
+    _seed(audit, 2)
+    witness.publish()
+    cut = len(audit.audit_path().read_text(encoding="utf-8").splitlines())
+    _seed(audit, 2)
+    witness.publish()
+    dropped = witness.records()[-1]["uuid"]
+    _truncate_to(audit, state, cut, 2)
+    path = audit.audit_path()
+    lines = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+    lines[1]["event"] = "witness_published"
+    lines[1]["details"] = {"uuid": dropped, "log_index": 9, "counter": 2}
+    prev = lines[0]["hash"]
+    for rec in lines[1:]:
+        rec["prev_hash"] = prev
+        body = {k: v for k, v in rec.items() if k != "hash"}
+        rec["hash"] = hashlib.sha256(prev.encode() + audit._canonical(body)).hexdigest()
+        prev = rec["hash"]
+    path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in lines), encoding="utf-8")
+    audit._write_head(len(lines), prev)
+    assert witness.verify()["status"] == "diverged"
+
+
+def test_a_local_key_that_differs_from_the_records_is_diverged_without_a_pin(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    (state / "witness.key").unlink()
+    witness._private_key()  # a fresh key; the records still name the old one
+    rep = witness.verify()
+    assert rep["status"] == "diverged"
+    assert any("key" in r for r in rep["reasons"])
+
+
+def test_an_index_that_omits_an_entry_we_just_confirmed_is_unwitnessed(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    monkeypatch.setattr(witness, "FRESH", 0)  # the fake log's entries are new; treat them as old enough to be indexed
+    fp = witness.fingerprint()
+    log.by_key[fp] = log.by_key[fp][:-1]
+    rep = witness.verify()
+    assert rep["status"] == "unwitnessed"
+    assert any("incomplete" in r for r in rep["reasons"])
+
+
+def test_a_mirror_claiming_the_public_log_id_is_not_trusted(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    monkeypatch.setattr(witness, "PUBLIC_LOG_ID", log.log_id)  # the fake stands in for the public log's key
+    _two_publications(witness, audit)
+    rep = witness.verify()
+    assert rep["status"] == "unwitnessed"
+    assert any("another address" in r for r in rep["reasons"])
+
+
+def _rewrite_everything(audit, state, witness):
+    """Re-chain every audit line from the first, and point each old record at its new head."""
+    path = audit.audit_path()
+    lines = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    lines[0]["details"] = {"rewritten": True}
+    prev = "0" * 64 if lines[0]["prev_hash"] == "0" * 64 else lines[0]["prev_hash"]
+    for rec in lines:
+        rec["prev_hash"] = prev
+        body = {k: v for k, v in rec.items() if k != "hash"}
+        rec["hash"] = hashlib.sha256(prev.encode() + audit._canonical(body)).hexdigest()
+        prev = rec["hash"]
+    path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in lines), encoding="utf-8")
+    audit._write_head(len(lines), prev)
+    recs = witness.records()
+    for r in recs:
+        r["head"] = lines[r["counter"] - 1]["hash"]
+    (state / "witness.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in recs), encoding="utf-8")
+
+
+def test_a_full_rewrite_hidden_behind_many_new_publications_is_diverged(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    monkeypatch.setattr(witness, "VERIFY_LIMIT", 2)
+    for _ in range(4):
+        _seed(audit, 2)
+        witness.publish()
+    _rewrite_everything(audit, state, witness)
+    for _ in range(3):  # more new publications than one run checks, all under the same key
+        _seed(audit, 1)
+        witness.publish()
+    assert audit.verify_chain()["ok"]
+    assert witness.verify()["status"] == "diverged"
+
+
+def test_a_repeated_publication_record_is_diverged(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    first = (state / "witness.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    with open(state / "witness.jsonl", "a", encoding="utf-8") as f:
+        f.write(first + "\n")  # a copy would dilute the sample of older records
+    rep = witness.verify()
+    assert rep["status"] == "diverged"
+    assert any("repeated" in r for r in rep["reasons"])

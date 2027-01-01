@@ -115,7 +115,7 @@ def run_model(action: str) -> int:
     return 0
 
 
-def run_witness(action: str) -> int:
+def run_witness(action: str, key: str | None = None) -> int:
     """`witness status` shows the settings and what was published; `publish` anchors the audit head in the log now
     (needs witness.enabled); `verify` checks every recent publication against the log. The first word of the
     output is the status: witnessed, unwitnessed or diverged. Only witnessed exits 0."""
@@ -132,13 +132,22 @@ def run_witness(action: str) -> int:
         res = witness.publish()
         sys.stdout.write(f"{res['status']}" + (f": log entry {res['log_index']}" if "log_index" in res else "") + "\n")
         return 0 if res["status"] in ("published", "nothing") else 1
-    rep = witness.verify()
+    pin = None
+    if key is not None:
+        pin = witness.parse_pin(key)
+        if pin is None:
+            sys.stderr.write("--key takes the 64 hex characters shown by `witness status`\n")
+            return 2
+    rep = witness.verify(pin=pin)
     why = "; ".join(rep["reasons"])
     since = rep.get("since")
-    sys.stdout.write(f"{rep['status']}: {rep['checked']} of {rep['records']} publication(s) checked against the log"
+    sys.stdout.write(f"{rep['status']} (log {rep['log']['url']}): {rep['checked']} of {rep['records']} publication(s) checked against the log"
                      + (f"; earliest checked covers up to line {since['counter']} (log time {since['integrated_time']})"
                         f", newest line {rep['latest']['counter']} (log time {rep['latest']['integrated_time']})"
                         if since else "")
+                     + (f"; {rep['interrupted']} entr{'y' if rep['interrupted'] == 1 else 'ies'} from interrupted publishes"
+                        if rep.get("interrupted") else "")
+                     + (f"; {rep['unchecked']} older not checked this run" if rep.get("unchecked") else "")
                      + (f"; {why}" if why else "") + "\n")
     return 0 if rep["status"] == "witnessed" else 1
 
@@ -171,6 +180,7 @@ def main() -> None:
 
     wi = sub.add_parser("witness", help="anchor the audit chain head in a transparency log (opt-in) and verify it")
     wi.add_argument("action", choices=["status", "enable", "disable", "publish", "verify"])
+    wi.add_argument("--key", help="install key fingerprint kept off this machine (verify only)")
 
     args = parser.parse_args()
 
@@ -181,7 +191,7 @@ def main() -> None:
     elif args.command == "model":
         sys.exit(run_model(args.action))
     elif args.command == "witness":
-        sys.exit(run_witness(args.action))
+        sys.exit(run_witness(args.action, args.key))
     elif args.command == "receipt":
         sys.exit(run_receipt(args.rev, args.attach or bool(args.sign_key), args.sign_key, args.statement))
     elif args.command == "verify-evidence":

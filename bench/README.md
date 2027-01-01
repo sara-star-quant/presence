@@ -20,6 +20,7 @@ See [HISTORY.md](HISTORY.md) for verified per-version numbers in both modes.
 | `cold_startup.py` | One sync hook fire (`user-prompt-submit.sh` by default) on an empty `PRESENCE_STATE`. Captures bash + python startup + module imports + settings parse. | n=50 |
 | `session_start_populated.py` | One end-to-end SessionStart fire against a state dir seeded with 10 KB `model.md`, 100 events, 50 telemetry claims. Captures the heaviest single hook. | n=50 |
 | `install_to_working.py` | `install.sh` against a fresh `CLAUDE_HOME` plus the `python3 lib/doctor.py --json --cwd <repo>` invocation that `/presence-status` runs. Captures the new-user first-impression path. | n=25 |
+| `witness_scale.py` | Witness verification cost as publications pile up: local check, install-key lookup and one entry check, at 1,000 to 30,000 publications. Needs the `cryptography` package. | n=5 |
 | `aggregate_session.py` | A synthetic 77-fire session: 1 SessionStart + 30 PostToolUse(Edit) + 10 PostToolUse(Bash) + 30 UserPromptSubmit + 5 PreToolUse(Bash) + 1 Stop. Captures the user-facing cumulative cost. | n=10 |
 
 ## Conventions
@@ -65,6 +66,17 @@ done
 - `aggregate_session` median 6.5 s for 77 fires (n=10)
 
 See [`HISTORY.md`](HISTORY.md) for the full version-by-version benchmark history.
+
+**Witness verification** (`witness_scale.py`, macOS arm64, Python 3.14; audit chain of ten lines per publication):
+
+- One entry check (checkpoint, entry timestamp, Merkle proof): 0.2 ms.
+- Install-key lookup against a loopback log: 2 ms at 1,000 publications, 12 ms at 10,000. The reply is 84 bytes per entry, 840 KB at the 10,000 cap.
+- Local check (`verify_chain` plus head comparison): 82 ms at 1,000 publications (2.3 MB audit log), 0.8 s at 10,000 (23 MB), 2.5 s at 30,000. It runs only when you call `witness verify`.
+- Reading the chain tail before each publish: 16 ms at 10,000 publications, in the detached child.
+- Scanning the audit chain for publication lines during `verify`: 34 ms at 10,000 publications.
+- Against the public log, one request takes about 150 ms (key, index) to 210 ms (entry). A run checks the newest 50 publications, so `witness verify` takes about 10 s, plus about 2 s for the older sample. The lookup adds one request.
+
+Network time dominates. Nothing here is on the Stop hook path, so sharding buys nothing for speed. The only ceiling is the 10,000-entry lookup cap.
 
 Linux numbers are typically 10-25% slower depending on the runner; the CI matrix bench tier (if/when added) will publish per-platform medians.
 
