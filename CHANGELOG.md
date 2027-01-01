@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.20.0
+
+The gate can anchor the audit head in a transparency log.
+
+The audit chain is tamper-evident against corruption and outsiders, but a process running as you can rewrite the log and its head file together. With the witness on, presence publishes the head to a public Rekor log, so rewriting any line at or before a published head becomes detectable. It is off by default and off under zerotrust.
+
+- New: `python3 lib/cli.py witness enable` turns it on. The Stop hook then publishes the head hash, line count and a timestamp at most once an hour, from a detached process, under an Ed25519 key generated for your install. No path, user name or repository name leaves the machine. A failed publish never blocks a turn.
+- New: `witness verify` checks each publication against the log: the inclusion proof, the signed checkpoint and the signed timestamp. It prints `witnessed`, `unwitnessed` or `diverged`. An offline or unreachable log gives `unwitnessed`, never an all-clear.
+- Fixed: snapshot restore skips per-machine files named inside an archive (the witness key, the lock and the unlock marker), matched without regard to case.
+- Limit: Rekor v1 only. The public instance publishes no acceptable-use terms for this kind of entry, so a self-hosted log is the alternative (`witness.url`, `witness.log_id`).
+
 ## v0.19.0
 
 The gate can verify Maven test runs.
