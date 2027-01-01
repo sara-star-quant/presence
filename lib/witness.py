@@ -30,13 +30,10 @@ import contextlib
 import hashlib
 import json
 import signal
-import subprocess
 import sys
-import threading
-import urllib.error
-import urllib.request
+import time
 
-from _common import append_jsonl, atomic_write, now_ts, settings, state_dir
+from _common import _flock, append_jsonl, atomic_write, now_ts, settings, state_dir
 
 DEFAULT_URL = "https://rekor.sigstore.dev"
 PUBLIC_LOG_ID = "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d"
@@ -44,6 +41,8 @@ PAYLOAD_TYPE = "application/vnd.presence.audit-head.v1+json"
 DEFAULT_INTERVAL = 3600
 MIN_INTERVAL = 900
 VERIFY_LIMIT = 50  # newest publications checked against the log per run
+VERIFY_BUDGET = 120.0  # seconds one verify run may spend asking the log
+FRESH = 900  # seconds during which a missing entry may be the log catching up, not tampering
 _TIMEOUT = 10.0
 _TOTAL = 30.0  # wall-clock cap per request: a log that drips bytes cannot hold the lock for days
 _MAX_BODY = 1_000_000
@@ -284,12 +283,21 @@ def verify_entry(entry: dict, log_key_pem: bytes, log_id: str, payload_hash: str
 
 # --- http -------------------------------------------------------------------------------------------------
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *a, **k):
-        return None
+_OPENER = None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+def _opener():
+    """Built on first use: the Stop hook imports this module on every turn and must not pay for the network stack."""
+    global _OPENER
+    if _OPENER is None:
+        import urllib.request
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+
+        _OPENER = urllib.request.build_opener(_NoRedirect)
+    return _OPENER
 
 
 @contextlib.contextmanager
@@ -313,12 +321,15 @@ def _deadline(seconds: float):
 
 
 def _http(method: str, url: str, body: bytes | None = None) -> tuple[int, bytes]:
+    import urllib.error
+    import urllib.request
+
     req = urllib.request.Request(url, data=body, method=method,  # noqa: S310  # nosec B310 scheme checked in _view
                                  headers={"Content-Type": "application/json", "Accept": "application/json"})
     try:
         with _deadline(_TOTAL):
             try:
-                with _OPENER.open(req, timeout=_TIMEOUT) as r:
+                with _opener().open(req, timeout=_TIMEOUT) as r:
                     status, raw = r.status, r.read(_MAX_BODY + 1)
             except urllib.error.HTTPError as exc:
                 with contextlib.closing(exc):
@@ -366,7 +377,7 @@ def publish() -> dict:
 
     try:
         with open(state_dir() / "witness.lock", "a+", encoding="utf-8") as lock:
-            unlock = _try_lock(lock.fileno())
+            unlock = _flock(lock.fileno(), block=False)
             if unlock is None:
                 return {"status": "busy"}
             try:
@@ -395,7 +406,7 @@ def publish() -> dict:
                        "verifier": pem_b64, "url": cfg["url"]}
                 append_jsonl(_records_path(), rec)
                 append("witness_published", {"log_index": entry["logIndex"], "uuid": uuid, "counter": lines})
-                atomic_write(_state_path(), json.dumps({"last_attempt": now_ts(), "last_lines": _tail(audit_path())[1]}))
+                atomic_write(_state_path(), json.dumps({"last_attempt": now_ts(), "last_lines": lines + 1}))  # our own audit line; a racing line stays unpublished
                 return {"status": "published", "log_index": entry["logIndex"], "uuid": uuid, "counter": lines}
             finally:
                 unlock()
@@ -408,19 +419,6 @@ def publish() -> dict:
     except (OSError, ValueError, KeyError, TypeError, binascii.Error) as exc:
         _warn("witness_publish_failed", f"publishing failed ({type(exc).__name__})", None)
         return {"status": "failed", "reason": type(exc).__name__}
-
-
-def _try_lock(fd: int):
-    """An exclusive lock without waiting, or None when another publisher holds it."""
-    try:
-        import fcntl
-    except ImportError:
-        return lambda: None
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return None
-    return lambda: fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def _warn(category: str, message: str, fix: str | None) -> None:
@@ -458,6 +456,9 @@ def maybe_publish() -> None:
 
 
 def _dispatch() -> None:
+    import subprocess
+    import threading
+
     try:
         proc = subprocess.Popen(
             [sys.executable, __file__, "--publish"],
@@ -549,10 +550,17 @@ def _check_log(v: dict, recs: list[dict], rep: dict, diverged: list[str]) -> int
             return 0
         pem = _pem(pem)
         confirmed = 0
+        began = time.monotonic()
         for r in recs[-VERIFY_LIMIT:]:
+            if time.monotonic() - began > VERIFY_BUDGET:
+                rep["reasons"].append("verification stopped at the time limit")
+                break
             status, raw = _http("GET", f"{v['url']}/api/v1/log/entries/{r['uuid']}")
             if status == 404:
-                diverged.append(f"the log has no entry {r.get('log_index')}")
+                if now_ts() - int(r.get("integrated_time") or 0) < FRESH:
+                    rep["reasons"].append(f"the log does not show entry {r.get('log_index')} yet")
+                else:
+                    diverged.append(f"the log has no entry {r.get('log_index')}")
                 continue
             if status != 200:
                 rep["reasons"].append("the log did not return an entry")

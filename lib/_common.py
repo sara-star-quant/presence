@@ -285,13 +285,19 @@ def repo_root(cwd: str | os.PathLike[str] | None = None) -> Path:
 # File I/O: atomic, locked where needed, encoding always utf-8
 # ---------------------------------------------------------------------------
 
-def _flock(fd: int, exclusive: bool = True) -> Callable[[], None]:
-    """Best-effort file lock. Returns a noop-on-unlock callable on platforms without fcntl."""
+def _flock(fd: int, exclusive: bool = True, block: bool = True) -> Callable[[], None] | None:
+    """Best-effort file lock. Returns a noop-on-unlock callable on platforms without fcntl.
+    With block=False it returns None instead of waiting when another process holds the lock."""
     try:
         import fcntl
     except ImportError:
         return lambda: None
-    fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | (0 if block else fcntl.LOCK_NB))
+    except OSError:
+        if block:
+            raise
+        return None
     return lambda: fcntl.flock(fd, fcntl.LOCK_UN)
 
 
