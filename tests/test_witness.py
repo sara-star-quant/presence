@@ -862,3 +862,34 @@ def test_cli_witness_enable_never_overwrites_a_corrupt_settings_file(wit, capsys
 
     assert cli.run_witness("enable") == 1
     assert (state / "settings.json").read_text(encoding="utf-8") == "{not json"
+
+
+def test_a_crash_while_writing_the_key_leaves_no_partial_key(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit, 2)
+
+    def boom(fd, mode):
+        raise OSError("disk full")
+
+    import os
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "fdopen", boom)
+        assert witness.publish()["status"] == "failed"
+    assert not list(state.glob("witness.key*"))
+    assert witness.publish()["status"] == "published"
+
+
+def test_verify_survives_a_record_missing_its_uuid_or_verifier(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit, 2)
+    assert witness.publish()["status"] == "published"
+    path = state / "witness.jsonl"
+    rec = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    for drop in ("uuid", "verifier"):
+        cut = {k: v for k, v in rec.items() if k != drop}
+        path.write_text(json.dumps(cut) + "\n", encoding="utf-8")
+        rep = witness.verify()
+        assert rep["status"] != "witnessed"

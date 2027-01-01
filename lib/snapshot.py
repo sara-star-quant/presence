@@ -62,6 +62,7 @@ _EXCLUDE_PATTERNS = (
     "unlock-*",
     ".unlock-*",
     "logs/.warned-*",
+    "witness.key.*",  # a key being written
     "witness.key",  # the audit witness key is per install; a copy on another machine would share it
     "witness.lock",
     "witness.state.json",
