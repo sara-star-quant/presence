@@ -562,6 +562,39 @@ def _check_log(v: dict, recs: list[dict], rep: dict, diverged: list[str]) -> int
     return 0
 
 
+def set_enabled(on: bool) -> tuple[bool, str]:
+    """Write the witness.enabled override. Refuses where publishing could not work or settings are locked."""
+    from unlock import can_write_settings
+
+    from presets import settings_path
+
+    if not can_write_settings():
+        return False, "settings are immutable under the active preset (zerotrust). Run /presence-unlock, then retry within 60s."
+    if on:
+        if not _have_crypto():
+            return False, "needs the cryptography package. Fix: pip install --user cryptography"
+        if not _view()["egress"]:
+            return False, "network.egress_allowed is false, so nothing can be published."
+    path = settings_path()
+    s: dict = {}
+    if path.exists():
+        try:
+            s = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return False, f"settings.json is unreadable ({exc}); fix it first, nothing was changed."
+        if not isinstance(s, dict):
+            return False, "settings.json is not a JSON object; fix it first, nothing was changed."
+    ov = s.get("overrides")
+    ov = ov if isinstance(ov, dict) else {}
+    ov["witness.enabled"] = on
+    s["overrides"] = ov
+    atomic_write(path, json.dumps(s, indent=2) + "\n")
+    if on:
+        return True, (f"enabled: the audit head goes to {_view()['url']} at most once per interval "
+                      "(head hash, line count, timestamp). Check it with: python3 lib/cli.py witness verify")
+    return True, "disabled: nothing more is published. Earlier entries stay in the log."
+
+
 def doctor_line() -> str:
     v = _view()
     if not v["enabled"]:
@@ -578,6 +611,8 @@ def status_lines() -> list[str]:
     if v["enabled"] and not v["egress"]:
         state = "blocked by zerotrust network.egress_allowed=false"
     out = [f"witness: {state}", f"published: {len(recs)}"]
+    if v["enabled"] and not _have_crypto():
+        out.append("needs the cryptography package. Fix: pip install --user cryptography")
     if recs:
         out.append(f"last: counter {recs[-1]['counter']}, log entry {recs[-1].get('log_index')}")
     return out
