@@ -161,7 +161,11 @@ class FakeLog:
             def do_GET(self):
                 uuid = self.path.rsplit("/", 1)[1]
                 if self.path == "/api/v1/log/publicKey":
-                    self._send(200, raw=log.pem)
+                    # the public instance answers a JSON Accept header with the PEM as a JSON string
+                    if "json" in (self.headers.get("Accept") or ""):
+                        self._send(200, raw=json.dumps(log.pem.decode("ascii")).encode("ascii"))
+                    else:
+                        self._send(200, raw=log.pem)
                 elif self.path.startswith("/api/v1/log/entries/") and log.mode != "gone" and uuid in log.entries:
                     self._send(200, log._render(uuid))
                 else:
