@@ -1,0 +1,2 @@
+{"ts":1798818512,"kind":"push","repo":"ae5ca6701aa9","intent":"git push origin main"}
+{"ts":1798818512,"kind":"commit","repo":"ae5ca6701aa9","root":"/private/var/folders/bh/_7hbmvg12psdrpdrjwf_4rrc0000gn/T/presence-fixture-ljj7ofc6/repo","sha":"0263f79d05d3485be1fd67c20e50ceaecc90d6bb","message":"fixture commit","intent":"git commit -m fixture"}
