@@ -6,7 +6,7 @@ The bar to add an item here is: someone asked, the maintainer thought about it, 
 
 ## Road to v1.0
 
-**Status**: far from it. 0.x continues (now at 0.19, then a release candidate) until the gaps in [v1-readiness.md](v1-readiness.md) are closed or explicitly accepted. 1.0 is a stability promise, not a milestone counter.
+**Status**: far from it. 0.x continues (now at 0.20, then a release candidate) until the gaps in [v1-readiness.md](v1-readiness.md) are closed or explicitly accepted. 1.0 is a stability promise, not a milestone counter.
 
 The code-level pieces are in place: the contract is frozen and enforced by `tests/test_contract.py` ([contract.md](contract.md)), the Zero-Trust gates fail closed, coverage gates at 80%, and each threat names a pinning test. What is missing is mostly outside the code: real-world validation, a host compatibility matrix, platform and artifact coverage, upgrade-path tests, an external security look, and a second maintainer. See [v1-readiness.md](v1-readiness.md) for the evidence and exit criteria per gap.
 
@@ -19,7 +19,7 @@ The code-level pieces are in place: the contract is frozen and enforced by `test
 **In order of dependency**:
 
 1. **Signed receipts (shipped, opt-in).** SSH-signed, verified against signers the verifier pins. A CI job now re-runs the required checks and attests the result for the tree, checked with `verify-evidence`; what is left is a CI step that reruns only the tests a receipt names.
-2. **A witnessed audit head.** Anchor the audit chain head somewhere the agent cannot rewrite: a separate-user daemon, or a periodic signed publish to a transparency log. Network is off under zerotrust, so this is opt-in with the trade-off stated. Today "tamper-evident" holds against corruption and outsiders, not against the agent running as the same user.
+2. **A witnessed audit head (shipped in 0.20, opt-in).** The chain head goes to a Rekor v1 transparency log, where the agent cannot rewrite it (`witness enable`, `witness verify`; see [security.md](security.md)). Network is off under zerotrust, so it stays off there. Open: Rekor v2 support, a signed-checkpoint check for self-hosted logs without a pinned id, and terms for the public instance.
 3. **A written format and test vectors.** The receipt and audit line formats as a spec with language-neutral vectors, checked by Python and Rust the way key storage already is. A standalone verifier crate comes after this and only if someone wants to embed it; a hash chain alone has many equivalents, a chain with a witness does not. Formal checking (a model checker or Kani on a small verifier) fits here and nowhere else in the product.
 4. **Receipt consumers.** A CI step and a pull request check that run `verify-receipt`. This is what makes the format useful to someone who does not run presence.
 5. **Test evidence from runner output (shipped).** When a pipe or `||` hides the exit code, the runner's own summary line decides (pytest, cargo, go, jest, vitest). More runners and a build-output reader are open.
