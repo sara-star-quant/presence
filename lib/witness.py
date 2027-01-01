@@ -29,6 +29,8 @@ import binascii
 import contextlib
 import hashlib
 import json
+import random
+import re
 import signal
 import sys
 import time
@@ -42,6 +44,11 @@ DEFAULT_INTERVAL = 3600
 MIN_INTERVAL = 900
 VERIFY_LIMIT = 50  # newest publications checked against the log per run
 VERIFY_BUDGET = 120.0  # seconds one verify run may spend asking the log
+SAMPLE_OLDER = 10  # older publications checked each run besides the newest window: the first one and random others
+FETCH_CAP = 200  # listed entries one verify run may fetch, whoever signed them
+INDEX_LIMIT = 10000  # entries the log may list for one key before verify stops asking; 84 bytes each, under _MAX_BODY
+PENDING_KEEP = 20  # payload hashes of publishes whose answer never reached us
+_UUID = re.compile(r"[0-9a-f]{64,80}")
 FRESH = 900  # seconds during which a missing entry may be the log catching up, not tampering
 _TIMEOUT = 10.0
 _TOTAL = 30.0  # wall-clock cap per request: a log that drips bytes cannot hold the lock for days
@@ -155,6 +162,40 @@ def _chain_hashes() -> list[str | None]:
             h = None
         out.append(h if isinstance(h, str) else None)
     return out
+
+
+def _fp_b64(verifier_b64) -> str | None:
+    """sha256 of the public key PEM, the form the log indexes a dsse entry's signer under."""
+    try:
+        return hashlib.sha256(base64.b64decode(verifier_b64, validate=True)).hexdigest()
+    except (ValueError, TypeError, binascii.Error):
+        return None
+
+
+def _key_fp() -> str | None:
+    if not (_key_path().exists() and _have_crypto()):
+        return None
+    try:
+        return hashlib.sha256(_public_pem(_private_key())).hexdigest()
+    except (_Failed, OSError, ValueError):
+        return None
+
+
+def fingerprint() -> str | None:
+    """This install's key as the log indexes it. None before the first publish."""
+    fp = _key_fp()
+    if fp:
+        return fp
+    for r in reversed(records()):
+        fp = _fp_b64(r.get("verifier"))
+        if fp:
+            return fp
+    return None
+
+
+def parse_pin(text: str) -> str | None:
+    t = str(text).strip().lower().removeprefix("sha256:")
+    return t if re.fullmatch(r"[0-9a-f]{64}", t) else None
 
 
 # --- crypto -----------------------------------------------------------------------------------------------
@@ -388,6 +429,9 @@ def publish() -> dict:
                 pem_b64 = _b64(_public_pem(key))
                 ts = now_ts()
                 payload = _canonical({"counter": lines, "head": head, "ts": ts})
+                intent = {"counter": lines, "head": head, "ts": ts}
+                pend = [p for p in _state().get("pending", []) if isinstance(p, dict) and p != intent]
+                atomic_write(_state_path(), json.dumps({**_state(), "pending": (pend + [intent])[-PENDING_KEEP:]}))  # an answer lost in transit leaves a known entry behind
                 sig = key.sign(_pae(PAYLOAD_TYPE, payload))
                 envelope = json.dumps({"payloadType": PAYLOAD_TYPE, "payload": _b64(payload),
                                        "signatures": [{"sig": _b64(sig)}]}, separators=(",", ":"))
@@ -406,7 +450,7 @@ def publish() -> dict:
                        "verifier": pem_b64, "url": cfg["url"]}
                 append_jsonl(_records_path(), rec)
                 append("witness_published", {"log_index": entry["logIndex"], "uuid": uuid, "counter": lines})
-                atomic_write(_state_path(), json.dumps({"last_attempt": now_ts(), "last_lines": lines + 1}))  # our own audit line; a racing line stays unpublished
+                atomic_write(_state_path(), json.dumps({"last_attempt": now_ts(), "last_lines": lines + 1, "pending": pend}))  # our own audit line; a racing line stays unpublished
                 return {"status": "published", "log_index": entry["logIndex"], "uuid": uuid, "counter": lines}
             finally:
                 unlock()
@@ -472,23 +516,46 @@ def _dispatch() -> None:
 
 # --- verify -----------------------------------------------------------------------------------------------
 
-def verify(online: bool = True) -> dict:
-    """status: witnessed | unwitnessed | diverged. Only a log that confirms every checked record is "witnessed"."""
+def _key_checks(v: dict, recs: list[dict], pin: str | None, rep: dict, diverged: list[str]) -> None:
+    kf = _key_fp()
+    if kf and any(_fp_b64(r.get("verifier")) != kf for r in recs):
+        diverged.append("a local record was signed by another key than the local witness key")
+    if v["log_id"] == PUBLIC_LOG_ID and v["url"] != DEFAULT_URL:
+        rep["reasons"].append("the settings reach the public log through another address; only the public address is trusted")
+    if pin:
+        if kf not in (None, pin):
+            diverged.append("the local witness key is not the pinned key")
+        if v["url"] != DEFAULT_URL or v["log_id"] != PUBLIC_LOG_ID:
+            rep["reasons"].append("the settings name a log other than the public one; the pin cannot vouch for it")
+        if any(_fp_b64(r.get("verifier")) != pin for r in recs):
+            diverged.append("a local record was signed by another key than the pinned one")
+
+
+def verify(online: bool = True, pin: str | None = None) -> dict:
+    """status: witnessed | unwitnessed | diverged. Only a log that confirms every checked record is "witnessed".
+
+    pin is the key fingerprint kept off this machine. It makes a wiped or re-keyed install show up: the log still
+    lists what the pinned key published."""
     v = _view()
     recs = records()
     rep: dict = {"status": "unwitnessed", "records": len(recs), "checked": 0, "reasons": [],
-                 "lines_after_last_publish": None, "since": None, "latest": None}
+                 "lines_after_last_publish": None, "since": None, "latest": None, "interrupted": 0, "unchecked": 0,
+                 "log": {"url": v["url"], "id": v["log_id"]}}
     hashes = _chain_hashes()
     diverged: list[str] = []
     audited = _audited_uuids()
-    if audited - {r.get("uuid") for r in recs}:
+    if set(audited) - {r.get("uuid") for r in recs}:
         diverged.append("a publication recorded in the audit chain is missing from the local records")
+    if len({r.get("uuid") for r in recs}) != len(recs):
+        diverged.append("a publication record is repeated")
     if not recs:
         rep["reasons"].append("nothing has been published")
     for r in recs:
         c = r["counter"]
         if c < 1 or c > len(hashes) or hashes[c - 1] != r["head"]:
             diverged.append(f"line {c} no longer matches the head published as log entry {r.get('log_index')}")
+    fp = pin or fingerprint()
+    _key_checks(v, recs, pin, rep, diverged)
     if recs:
         rep["lines_after_last_publish"] = max(0, len(hashes) - max(r["counter"] for r in recs))
     try:
@@ -500,7 +567,7 @@ def verify(online: bool = True) -> dict:
         rep["reasons"].append("the audit chain could not be read")
 
     confirmed = 0
-    if recs and not diverged:
+    if (recs or fp) and not diverged:
         if not online or not v["egress"]:
             rep["reasons"].append("not checked against the log (offline or egress blocked)")
         elif not v["url_ok"] or not v["log_id"]:
@@ -508,7 +575,7 @@ def verify(online: bool = True) -> dict:
         elif not _have_crypto():
             rep["reasons"].append("checking the log needs the cryptography package")
         else:
-            confirmed = _check_log(v, recs, rep, diverged)
+            confirmed = _check_log(v, recs, rep, diverged, fp)
     if diverged:
         rep["status"] = "diverged"
         rep["reasons"] = diverged + rep["reasons"]
@@ -517,19 +584,24 @@ def verify(online: bool = True) -> dict:
     return rep
 
 
-def _audited_uuids() -> set:
+def _audited_uuids() -> dict[str, int]:
+    """uuid -> 1-based line number of the audit line that names it."""
     from audit import audit_path
 
-    out = set()
+    out: dict[str, int] = {}
     try:
+        n = 0
         for line in audit_path().read_text(encoding="utf-8", errors="replace").split("\n"):
+            if not line.strip():
+                continue
+            n += 1
             if '"witness_published"' in line:
                 try:
                     rec = json.loads(line)
                 except ValueError:
                     continue
                 if rec.get("event") == "witness_published" and isinstance((rec.get("details") or {}).get("uuid"), str):
-                    out.add(rec["details"]["uuid"])
+                    out.setdefault(rec["details"]["uuid"], n)
     except OSError:
         pass
     return out
@@ -542,7 +614,76 @@ def _payload_hash(r: dict) -> str | None:
     return hashlib.sha256(_canonical({"counter": r["counter"], "head": r["head"], "ts": r["ts"]})).hexdigest()
 
 
-def _check_log(v: dict, recs: list[dict], rep: dict, diverged: list[str]) -> int:
+def _sweep(v: dict, pem: bytes, fp: str, known: set, rep: dict, *, diverged: list[str], began: float,
+           expect: frozenset = frozenset()) -> None:
+    """Ask the log for every entry this key signed. One the local records lack means records were dropped."""
+    status, raw = _http("POST", v["url"] + "/api/v1/index/retrieve", json.dumps({"hash": "sha256:" + fp}).encode())
+    if status != 200:
+        rep["reasons"].append("the log did not list the entries for this key")
+        return
+    try:
+        ids = json.loads(raw)
+    except ValueError:
+        ids = None
+    if not (isinstance(ids, list) and all(isinstance(i, str) and _UUID.fullmatch(i) for i in ids)):
+        rep["reasons"].append("the log's list of entries for this key is malformed")
+        return
+    if len(ids) > INDEX_LIMIT:
+        rep["reasons"].append("the log lists too many entries for this key to check")
+        return
+    if expect - set(ids):
+        rep["reasons"].append("the log's list of entries for this key is incomplete")
+        return
+    # An interrupted publish excuses an entry only while its head is still in the chain: dropped or rewritten lines lose it.
+    intents = [p for p in _state().get("pending", []) if isinstance(p, dict)]
+    chain = _chain_hashes() if intents else []  # the chain is parsed only when a publish was interrupted
+    pending = {hashlib.sha256(_canonical(p)).hexdigest() for p in intents
+               if isinstance(p.get("counter"), int) and isinstance(p.get("ts"), int)
+               and 1 <= p["counter"] <= len(chain) and chain[p["counter"] - 1] == p.get("head")
+               and set(p) == {"counter", "head", "ts"}}
+    unknown = [i for i in ids if i not in known]
+    relevant = fetched = 0
+    for uuid in reversed(unknown):  # newest first; entries that only list our key do not use up the window
+        if relevant >= VERIFY_LIMIT or fetched >= FETCH_CAP:
+            rep["reasons"].append("more unrecorded entries than one run checks")
+            break
+        if time.monotonic() - began > VERIFY_BUDGET:
+            rep["reasons"].append("verification stopped at the time limit")
+            return
+        fetched += 1
+        status, raw = _http("GET", f"{v['url']}/api/v1/log/entries/{uuid}")
+        if status != 200:
+            rep["reasons"].append("the log did not return a listed entry")
+            continue
+        got, entry = _single(raw)
+        why = verify_entry(entry, pem, v["log_id"]) if got == uuid else "the log returned another entry than asked"
+        try:
+            spec = json.loads(base64.b64decode(entry["body"]))["spec"]
+            signers = {_fp_b64(x["verifier"]) for x in spec["signatures"]}
+            phash = spec["payloadHash"]["value"]
+        except (ValueError, KeyError, IndexError, TypeError, binascii.Error):
+            why = why or "a listed entry is malformed"
+        if why:
+            rep["reasons"].append(why)
+            relevant += 1
+        elif fp not in signers:
+            continue  # signed by someone else: it only names our key, and says nothing about our records
+        else:
+            relevant += 1
+            if phash in pending:
+                rep["interrupted"] += 1
+            else:
+                diverged.append(f"the log holds entry {entry['logIndex']} from this install that the local records lack")
+
+
+def _older_sample(recs: list[dict]) -> tuple[list[dict], int]:
+    """The first publication and a few random older ones, so a rewrite hidden behind new publications still shows."""
+    older = recs[:-VERIFY_LIMIT]
+    picks = older[:1] + random.sample(older[1:], min(SAMPLE_OLDER - 1, max(0, len(older) - 1)))
+    return picks, max(0, len(older) - len(picks))
+
+
+def _check_log(v: dict, recs: list[dict], rep: dict, diverged: list[str], fp: str | None = None) -> int:
     try:
         status, pem = _http("GET", v["url"] + "/api/v1/log/publicKey")
         if status != 200:
@@ -550,8 +691,11 @@ def _check_log(v: dict, recs: list[dict], rep: dict, diverged: list[str]) -> int
             return 0
         pem = _pem(pem)
         confirmed = 0
+        seen: list[str] = []
+        listed: set[str] = set()
         began = time.monotonic()
-        for r in recs[-VERIFY_LIMIT:]:
+        picks, rep["unchecked"] = _older_sample(recs)
+        for r in picks + recs[-VERIFY_LIMIT:]:
             if time.monotonic() - began > VERIFY_BUDGET:
                 rep["reasons"].append("verification stopped at the time limit")
                 break
@@ -576,11 +720,20 @@ def _check_log(v: dict, recs: list[dict], rep: dict, diverged: list[str]) -> int
                 rep["reasons"].append(why)
             else:
                 confirmed += 1
+                seen.append(r["uuid"])
+                if now_ts() - int(entry["integratedTime"]) >= FRESH:
+                    listed.add(r["uuid"])  # old enough that the log's index must show it
                 at = {"counter": r["counter"], "integrated_time": entry["integratedTime"]}
                 if rep["since"] is None or at["counter"] < rep["since"]["counter"]:
                     rep["since"] = at
                 if rep["latest"] is None or at["counter"] > rep["latest"]["counter"]:
                     rep["latest"] = at
+        if fp and confirmed == rep["checked"]:
+            # Known means checked against the log just now, or named by an audit line at or before the newest
+            # confirmed head: history a published head already protects. A record file alone proves nothing.
+            newest = rep["latest"]["counter"] if rep["latest"] else 0
+            known = set(seen) | {u for u, n in _audited_uuids().items() if n <= newest}
+            _sweep(v, pem, fp, known, rep, diverged=diverged, began=began, expect=frozenset(listed))
         return confirmed
     except _Unreachable:
         rep["reasons"].append("the log could not be reached")
@@ -640,6 +793,11 @@ def status_lines() -> list[str]:
     out = [f"witness: {state}", f"published: {len(recs)}"]
     if v["enabled"] and not _have_crypto():
         out.append("needs the cryptography package. Fix: pip install --user cryptography")
+    fp = fingerprint()
+    if fp:
+        out.append(f"key: sha256:{fp} (keep a copy off this machine, then: witness verify --key {fp})")
+    if len(recs) >= INDEX_LIMIT * 0.8:
+        out.append(f"{len(recs)} publications: the install-key lookup stops at {INDEX_LIMIT}. Raise witness.interval_seconds before then.")
     if recs:
         out.append(f"last: counter {recs[-1]['counter']}, log entry {recs[-1].get('log_index')}")
     return out
