@@ -5,8 +5,15 @@ integrity CLI. Targets issue #39 (climb toward the 80% Silver gate)."""
 import importlib
 import json
 import sys
+import time
 
 import pytest
+
+
+def _an_hour_ago() -> int:
+    """A realistic epoch second: git misreads a tiny --since value such as @1 and lists no commits."""
+    return int(time.time()) - 3600
+
 
 # --------------------------------------------------------------------------
 # cli.py dispatch
@@ -143,7 +150,7 @@ def test_scan_for_revert_finds_revert(isolated_state, fake_repo):
         ["git", "commit", "--allow-empty", "-m", f"Revert {sha[:7]} bad", "-q"],
         cwd=fake_repo, check=True,
     )
-    findings = t.scan_for_revert(str(fake_repo), 1)
+    findings = t.scan_for_revert(str(fake_repo), _an_hour_ago())
     assert any(f["tracked"] == sha for f in findings)
 
 
@@ -164,7 +171,7 @@ def test_async_scan_for_revert_finds_revert(isolated_state, fake_repo):
         ["git", "commit", "--allow-empty", "-m", f"Revert {sha[:7]} bad", "-q"],
         cwd=fake_repo, check=True,
     )
-    findings = asyncio.run(t.async_scan_for_revert(str(fake_repo), 1))
+    findings = asyncio.run(t.async_scan_for_revert(str(fake_repo), _an_hour_ago()))
     assert any(f["tracked"] == sha for f in findings)
 
 
@@ -181,7 +188,7 @@ def test_async_scan_for_revert_empty_without_tracked_claims(isolated_state, fake
     import asyncio
 
     t = _reload_telemetry()
-    assert asyncio.run(t.async_scan_for_revert(str(fake_repo), 1)) == []
+    assert asyncio.run(t.async_scan_for_revert(str(fake_repo), _an_hour_ago())) == []
 
 
 # --------------------------------------------------------------------------
