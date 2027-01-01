@@ -559,8 +559,40 @@ def test_an_entry_the_log_never_saw_is_diverged(wit, log):
     witness = configure(log.url, **{"witness.log_id": log.log_id})
     _seed(audit)
     witness.publish()
+    _age_records(state)
     log.mode = "gone"
     assert witness.verify()["status"] == "diverged"
+
+
+def _age_records(state, seconds=7200):
+    path = state / "witness.jsonl"
+    rows = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines()]
+    for r in rows:
+        r["integrated_time"] -= seconds
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def test_a_fresh_entry_the_log_does_not_show_yet_is_not_a_tamper_alarm(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.publish()
+    log.mode = "gone"
+    rep = witness.verify()
+    assert rep["status"] == "unwitnessed"
+    assert any("yet" in r for r in rep["reasons"])
+
+
+def test_verify_stops_at_its_time_budget(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit)
+    witness.publish()
+    monkeypatch.setattr(witness, "VERIFY_BUDGET", -1.0)
+    rep = witness.verify()
+    assert rep["status"] == "unwitnessed"
+    assert rep["checked"] == 0
+    assert any("time limit" in r for r in rep["reasons"])
 
 
 def test_a_log_with_another_id_is_not_trusted(wit, log):
@@ -893,3 +925,32 @@ def test_verify_survives_a_record_missing_its_uuid_or_verifier(wit, log):
         path.write_text(json.dumps(cut) + "\n", encoding="utf-8")
         rep = witness.verify()
         assert rep["status"] != "witnessed"
+
+
+def test_importing_the_module_does_not_load_the_network_stack():
+    """The Stop hook imports witness on every turn, so the off path must cost no network imports."""
+    import subprocess
+    import sys
+
+    lib = str(Path(__file__).resolve().parent.parent / "lib")
+    code = (f"import sys; sys.path.insert(0, {lib!r}); import witness, hook_stop; "
+            "bad = [m for m in ('urllib.request', 'http.client', 'ssl') if m in sys.modules]; print(bad)")
+    out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, check=True).stdout.strip()
+    assert out == "[]", out
+
+
+def test_a_line_another_process_appends_during_publish_is_not_marked_published(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _seed(audit, 2)
+    real = audit.append
+
+    def racing(event, data=None, *a, **k):
+        real(event, data, *a, **k)
+        if event == "witness_published":
+            real("other_process_line", {})
+
+    monkeypatch.setattr(audit, "append", racing)
+    assert witness.publish()["status"] == "published"
+    last = json.loads((state / "witness.state.json").read_text(encoding="utf-8"))["last_lines"]
+    assert last < audit._tail(audit.audit_path())[1]
