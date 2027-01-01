@@ -325,6 +325,18 @@ def _http(method: str, url: str, body: bytes | None = None) -> tuple[int, bytes]
     return status, raw
 
 
+def _pem(raw: bytes) -> bytes:
+    """The log key as PEM bytes. The public instance wraps it in a JSON string when asked for JSON."""
+    if raw.lstrip().startswith(b'"'):
+        try:
+            text = json.loads(raw)
+        except ValueError:
+            return raw
+        if isinstance(text, str):
+            return text.encode("utf-8")
+    return raw
+
+
 def _single(raw: bytes) -> tuple[str, dict]:
     try:
         obj = json.loads(raw)
@@ -530,6 +542,7 @@ def _check_log(v: dict, recs: list[dict], rep: dict, diverged: list[str]) -> int
         if status != 200:
             rep["reasons"].append("the log did not give its public key")
             return 0
+        pem = _pem(pem)
         confirmed = 0
         for r in recs[-VERIFY_LIMIT:]:
             status, raw = _http("GET", f"{v['url']}/api/v1/log/entries/{r['uuid']}")

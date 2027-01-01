@@ -51,7 +51,7 @@
     "lib/update_check.py": "0c57d01efb6a58be672f4bdcbfc8ef971ccceb70c22d3ab71f51e3cba3436d3f",
     "lib/verify.py": "5330a49781fc160171951a38c82ca26913da4b22f5cc48e23c833e436bfa5a78",
     "lib/warnings_log.py": "d75179dfd72cc53f6a0d6f274e2c84f500545ed931ce5a4478d884e445933086",
-    "lib/witness.py": "f262559804c1c61157feda6253ff6aee23467240ef28a78ba638123c55c160e6",
+    "lib/witness.py": "75dea7f03b3534069b122549184f16974636c50a7ebeba4dbd8c7365dad9800f",
     "lib/worktree.py": "62b516e53309d6efc79c1e6e7bdb07011b6223b0ab1bc42805375bb9400e203e",
     "presets/_schema.json": "cf7442d15571ce6f3a7cc86a3716c064b0b4f259503bf136f731a090da73a893",
     "presets/enterprise-strict.json": "1b14e70990eb8d9b2e990131f887db6f7eadfc4f2dedadc242ff83578384eadf",
