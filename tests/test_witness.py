@@ -790,3 +790,71 @@ def test_a_replaced_shorter_chain_is_published_not_ignored(wit, log, monkeypatch
     monkeypatch.setattr(witness, "_dispatch", lambda: calls.append(1))
     witness.maybe_publish()
     assert calls == [1]
+
+
+# --- enable and disable --------------------------------------------------------------------------------------
+
+def _settings(state):
+    return json.loads((state / "settings.json").read_text(encoding="utf-8"))
+
+
+def test_cli_witness_enable_writes_the_override_and_keeps_the_rest(wit, capsys):
+    w, audit, configure, state = wit
+    (state / "settings.json").write_text(json.dumps({"preset": "team-oss", "overrides": {"x.y": 1}}), encoding="utf-8")
+    import cli
+
+    assert cli.run_witness("enable") == 0
+    s = _settings(state)
+    assert s["preset"] == "team-oss"
+    assert s["overrides"] == {"x.y": 1, "witness.enabled": True}
+    assert capsys.readouterr().out.startswith("enabled")
+    assert cli.run_witness("disable") == 0
+    assert _settings(state)["overrides"]["witness.enabled"] is False
+    assert capsys.readouterr().out.startswith("disabled")
+
+
+def test_cli_witness_enable_works_without_a_settings_file(wit):
+    w, audit, configure, state = wit
+    import cli
+
+    assert cli.run_witness("enable") == 0
+    assert _settings(state)["overrides"] == {"witness.enabled": True}
+
+
+def test_cli_witness_enable_refuses_without_the_crypto_package(wit, monkeypatch, capsys):
+    w, audit, configure, state = wit
+    import cli
+
+    monkeypatch.setattr(w, "_have_crypto", lambda: False)
+    assert cli.run_witness("enable") == 1
+    assert not (state / "settings.json").exists()
+    assert "pip install --user cryptography" in capsys.readouterr().out
+
+
+def test_cli_witness_enable_refuses_when_egress_is_blocked(wit, capsys):
+    w, audit, configure, state = wit
+    (state / "settings.json").write_text(json.dumps({"overrides": {"network.egress_allowed": False}}), encoding="utf-8")
+    import cli
+
+    assert cli.run_witness("enable") == 1
+    assert "witness.enabled" not in _settings(state)["overrides"]
+    assert "egress" in capsys.readouterr().out
+
+
+def test_cli_witness_enable_refuses_on_immutable_settings(wit, capsys):
+    w, audit, configure, state = wit
+    (state / "settings.json").write_text(json.dumps({"preset": "zerotrust"}), encoding="utf-8")
+    import cli
+
+    assert cli.run_witness("enable") == 1
+    assert _settings(state) == {"preset": "zerotrust"}
+    assert "unlock" in capsys.readouterr().out
+
+
+def test_cli_witness_enable_never_overwrites_a_corrupt_settings_file(wit, capsys):
+    w, audit, configure, state = wit
+    (state / "settings.json").write_text("{not json", encoding="utf-8")
+    import cli
+
+    assert cli.run_witness("enable") == 1
+    assert (state / "settings.json").read_text(encoding="utf-8") == "{not json"

@@ -124,6 +124,10 @@ def run_witness(action: str) -> int:
     if action == "status":
         sys.stdout.write("\n".join(witness.status_lines()) + "\n")
         return 0
+    if action in ("enable", "disable"):
+        ok, msg = witness.set_enabled(action == "enable")
+        sys.stdout.write(msg + "\n")
+        return 0 if ok else 1
     if action == "publish":
         res = witness.publish()
         sys.stdout.write(f"{res['status']}" + (f": log entry {res['log_index']}" if "log_index" in res else "") + "\n")
@@ -166,7 +170,7 @@ def main() -> None:
     mo.add_argument("action", choices=["show", "replace"])
 
     wi = sub.add_parser("witness", help="anchor the audit chain head in a transparency log (opt-in) and verify it")
-    wi.add_argument("action", choices=["status", "publish", "verify"])
+    wi.add_argument("action", choices=["status", "enable", "disable", "publish", "verify"])
 
     args = parser.parse_args()
 

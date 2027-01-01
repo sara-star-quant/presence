@@ -78,7 +78,7 @@ The PreToolUse commit/push confidence gate is an advisory nudge, not an access c
 
 The audit chain is tamper-evident against corruption and outsiders. A process running as you can still rewrite the log and its head file together. The witness closes that gap for history: presence publishes the chain head to a Rekor v1 transparency log, which timestamps it and keeps it. After that, rewriting any line at or before a published head is detectable.
 
-Turn it on with the dotted override `witness.enabled: true` in `settings.json`. It stays off under zerotrust, which blocks all network egress. No bundled preset enables it. Publishing needs the optional `cryptography` package.
+Turn it on with `python3 lib/cli.py witness enable` (`disable` turns it off). The command checks for the optional `cryptography` package first and refuses under zerotrust, which blocks all network egress. No bundled preset enables it.
 
 - **What leaves the machine:** the head hash, the line count and a timestamp, in a DSSE envelope signed by an Ed25519 key. Each install generates the key once (`witness.key` in the state directory, mode 0600) and uses it for nothing else. No path, user name, repository name or preset goes out. The entry and the public key are public and permanent.
 - **When:** from the Stop hook at most once per `witness.interval_seconds` (default 3600, floor 900) and only when the chain has new lines. A detached child does the work, so a slow or dead log never delays a turn. Each request has a 30 second cap and a second publisher never queues behind the first. A failure logs one warning and retries after the interval.
