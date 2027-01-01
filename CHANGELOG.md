@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.21.0
+
+The witness can be pinned to your install key.
+
+`witness verify` now asks the log for every entry your install key signed, so dropping the newest records together with the chain lines they cover no longer passes. Save the key fingerprint that `witness status` prints somewhere off the machine, then run `witness verify --key <fingerprint>`: a wiped state directory, a fresh key or a re-signed chain all report `diverged`.
+
+- New: the lookup reports `diverged` for any log entry the local records lack or that another key signed. Each run checks the newest 50 publications, the first one and up to nine random older ones, and prints how many it skipped.
+- New: `--key` pins the install key. With a pin, a log other than the public one reports `unwitnessed`, because settings on disk can be rewritten by the same process.
+- Changed: a publish whose reply never arrived reports `unwitnessed` until the next publish shows the chain went on past it.
+- Limit: the lookup covers 10,000 entries per key (about 14 months of hourly publishing). `bench/witness_scale.py` measures the cost. Rekor v2 is not supported.
+
 ## v0.20.0
 
 The gate can anchor the audit head in a transparency log.

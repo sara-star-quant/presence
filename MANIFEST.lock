@@ -2,7 +2,7 @@
   "_format": 1,
   "files": {
     ".claude-plugin/marketplace.json": "066ae0d198f750ebfb7b1df4d1b2dffc3db01030d8c5d5865be0064c007c79ff",
-    ".claude-plugin/plugin.json": "6c0564ff49679fd9efb9796528324226fc39f180e6295ffb876c920015ea1d6a",
+    ".claude-plugin/plugin.json": "0e1169c7471be51a09ca7fc390b8d8b33dd7f80a4e13c1174020135f5566ccb1",
     "agents/model-curator.md": "d8592c163b3d33933b319f61d415b5598832d24f91fd00e3c2c99d75c3b908bd",
     "commands/presence-bugreport.md": "dfa35b61dfcf30f0f268fb0c8fed6dbd92f7da058fca34f07b9beab8a52ddf79",
     "commands/presence-curate.md": "0cb3437af4db71c0940c714b9f4c9a727f4b36846feb2bb8bed9cf77ad3c11b1",
@@ -19,7 +19,7 @@
     "hooks/scripts/session-start.sh": "8d1c7ae9ae0884fb88bc9e18f949dc9d5bd1c3ce1aff40da14088128917b09fb",
     "hooks/scripts/stop.sh": "54ead2f0f29aefcf9120f44f99f9c7f5357fbbacc9330d28e942200947595267",
     "hooks/scripts/user-prompt-submit.sh": "006cc582419f061934dc94842de6240722b48ac23578c1b0c84ae1ceaad6df60",
-    "lib/__init__.py": "6cafc5d57ed4a7963cb38ef29d6a7a9bca62997b5f164fc7e53e7c94f05a8e50",
+    "lib/__init__.py": "8cedaf3a57adcdcc9328b7ce2a08e20026dcebbb4cf18b69722b03a5b3775160",
     "lib/_common.py": "a90dfc559c2db36e3828d19bc517ea88580c3e41b69fa3b969ee12e97e4f93c4",
     "lib/audit.py": "30230ec1c96dc5c6d41c0fb6dd3e712e7531b7a4eda86928bd65727e1a0619eb",
     "lib/bugreport.py": "6d1f518382e33e032dedff37a4007c7dcc1d7a196100431d86f1d48c36f049fd",

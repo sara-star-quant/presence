@@ -4,13 +4,13 @@ An honest gap analysis. 1.0 is a promise to people who depend on presence that t
 
 ## Where we are
 
-Facts as of v0.20.0 (2027-01-01):
+Facts as of v0.21.0 (2027-01-01):
 
 | Signal | Value |
 |---|---|
 | Age | first commit 2026-04-26, about seven months |
-| Releases | 45 tags; v0.9.0, v0.9.1, v0.9.2 and v0.10.0 all shipped on the same day |
-| Contributors | one author (235 commits on main), one contributor on GitHub, bus factor 1 |
+| Releases | 46 tags; v0.9.0, v0.9.1, v0.9.2 and v0.10.0 all shipped on the same day |
+| Contributors | one author (243 commits on main), one contributor on GitHub, bus factor 1 |
 | Outside signal | 9 stars, 0 forks, three open issues (#9 native Windows, #123 directory listing, #223 the .NET runner), no user-filed bugs |
 | Tests | over 1,600 passing, 85% statement coverage (gate: 80%) |
 | Platforms in CI | Linux (x86_64 and arm64, Python 3.12 to 3.14) and macOS (Python 3.13); no Windows |
