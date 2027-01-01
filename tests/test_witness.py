@@ -1060,6 +1060,9 @@ def test_a_publish_whose_reply_was_lost_is_not_a_tamper_alarm(wit, log, monkeypa
     assert witness.publish()["status"] == "failed"  # the log took the entry, we never saw the answer
     monkeypatch.setattr(witness, "_single", real)
     assert len(log.entries) == 3
+    assert witness.verify()["status"] == "unwitnessed"  # nothing later confirms the chain went on past it
+    _seed(audit, 1)
+    assert witness.publish()["status"] == "published"
     assert witness.verify()["status"] == "witnessed"
 
 
@@ -1160,6 +1163,42 @@ def test_planting_a_pending_hash_cannot_hide_dropped_records(wit, log):
     assert witness.verify()["status"] == "diverged"
 
 
+def _plant(state, intent):
+    st = json.loads((state / "witness.state.json").read_text(encoding="utf-8"))
+    st["pending"] = [intent]
+    (state / "witness.state.json").write_text(json.dumps(st), encoding="utf-8")
+
+
+def test_a_planted_intent_with_the_wrong_head_excuses_nothing(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    first = _two_publications(witness, audit)
+    rec = json.loads((state / "witness.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    _truncate_to(audit, state, first, 1)
+    _plant(state, {"counter": first, "head": rec["head"], "ts": rec["ts"]})
+    assert witness.verify()["status"] == "diverged"
+
+
+def test_a_planted_intent_with_an_extra_key_excuses_nothing(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    rec = json.loads((state / "witness.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    _truncate_to(audit, state, rec["counter"], 1)
+    _plant(state, {"counter": rec["counter"], "head": rec["head"], "ts": rec["ts"], "x": 1})
+    assert witness.verify()["status"] == "diverged"
+
+
+def test_a_planted_intent_for_the_newest_publication_is_not_witnessed(wit, log):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    _two_publications(witness, audit)
+    rec = json.loads((state / "witness.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    _truncate_to(audit, state, rec["counter"], 1)  # the chain ends at the witnessed head, without its publication line
+    _plant(state, {"counter": rec["counter"], "head": rec["head"], "ts": rec["ts"]})  # all public in the log entry
+    assert witness.verify()["status"] != "witnessed"
+
+
 def test_an_excused_interrupted_publish_is_reported(wit, log, monkeypatch):
     witness, audit, configure, state = wit
     witness = configure(log.url, **{"witness.log_id": log.log_id})
@@ -1168,6 +1207,8 @@ def test_an_excused_interrupted_publish_is_reported(wit, log, monkeypatch):
     monkeypatch.setattr(witness, "_single", lambda raw: (_ for _ in ()).throw(witness._Failed("reply lost")))
     witness.publish()
     monkeypatch.undo()
+    _seed(audit, 1)
+    witness.publish()
     rep = witness.verify()
     assert rep["status"] == "witnessed"
     assert rep["interrupted"] == 1
@@ -1310,3 +1351,36 @@ def test_a_repeated_publication_record_is_diverged(wit, log):
     rep = witness.verify()
     assert rep["status"] == "diverged"
     assert any("repeated" in r for r in rep["reasons"])
+
+
+def test_the_older_sample_always_holds_the_first_record_and_counts_the_rest(wit):
+    witness = wit[0]
+    limit, take = witness.VERIFY_LIMIT, witness.SAMPLE_OLDER
+    for older_n, want in ((0, 0), (1, 1), (take, take), (take + 20, take)):
+        recs = list(range(older_n + limit))
+        picks, unchecked = witness._older_sample(recs)
+        assert len(picks) == want
+        assert len(set(picks)) == want
+        assert all(p < older_n for p in picks)
+        assert older_n == 0 or picks[0] == 0
+        assert unchecked == older_n - want
+
+
+def test_more_unrecorded_entries_than_one_run_checks_is_reported(wit, log, monkeypatch):
+    witness, audit, configure, state = wit
+    witness = configure(log.url, **{"witness.log_id": log.log_id})
+    first = _two_publications(witness, audit)
+    _seed(audit, 1)
+    witness.publish()
+    _truncate_to(audit, state, first, 1)
+    monkeypatch.setattr(witness, "VERIFY_LIMIT", 1)
+    rep = witness.verify()
+    assert rep["status"] == "diverged"
+    assert any("more unrecorded entries" in r for r in rep["reasons"])
+
+
+def test_a_pin_is_refused_outside_verify(wit, capsys):
+    import cli
+    assert cli.run_witness("status", "a" * 64) == 2
+    assert cli.run_witness("publish", "a" * 64) == 2
+    assert "witness verify` only" in capsys.readouterr().err

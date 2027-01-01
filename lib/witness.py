@@ -614,6 +614,16 @@ def _payload_hash(r: dict) -> str | None:
     return hashlib.sha256(_canonical({"counter": r["counter"], "head": r["head"], "ts": r["ts"]})).hexdigest()
 
 
+def _live_intents() -> dict[str, int]:
+    """Payload hash to counter for each interrupted publish whose head is still in the chain: dropped or rewritten lines lose it."""
+    intents = [p for p in _state().get("pending", []) if isinstance(p, dict)]
+    chain = _chain_hashes() if intents else []  # the chain is parsed only when a publish was interrupted
+    return {hashlib.sha256(_canonical(p)).hexdigest(): p["counter"] for p in intents
+            if isinstance(p.get("counter"), int) and isinstance(p.get("ts"), int)
+            and 1 <= p["counter"] <= len(chain) and chain[p["counter"] - 1] == p.get("head")
+            and set(p) == {"counter", "head", "ts"}}
+
+
 def _sweep(v: dict, pem: bytes, fp: str, known: set, rep: dict, *, diverged: list[str], began: float,
            expect: frozenset = frozenset()) -> None:
     """Ask the log for every entry this key signed. One the local records lack means records were dropped."""
@@ -634,13 +644,8 @@ def _sweep(v: dict, pem: bytes, fp: str, known: set, rep: dict, *, diverged: lis
     if expect - set(ids):
         rep["reasons"].append("the log's list of entries for this key is incomplete")
         return
-    # An interrupted publish excuses an entry only while its head is still in the chain: dropped or rewritten lines lose it.
-    intents = [p for p in _state().get("pending", []) if isinstance(p, dict)]
-    chain = _chain_hashes() if intents else []  # the chain is parsed only when a publish was interrupted
-    pending = {hashlib.sha256(_canonical(p)).hexdigest() for p in intents
-               if isinstance(p.get("counter"), int) and isinstance(p.get("ts"), int)
-               and 1 <= p["counter"] <= len(chain) and chain[p["counter"] - 1] == p.get("head")
-               and set(p) == {"counter", "head", "ts"}}
+    pending = _live_intents()
+    newest = rep["latest"]["counter"] if rep["latest"] else 0
     unknown = [i for i in ids if i not in known]
     relevant = fetched = 0
     for uuid in reversed(unknown):  # newest first; entries that only list our key do not use up the window
@@ -670,8 +675,10 @@ def _sweep(v: dict, pem: bytes, fp: str, known: set, rep: dict, *, diverged: lis
             continue  # signed by someone else: it only names our key, and says nothing about our records
         else:
             relevant += 1
-            if phash in pending:
-                rep["interrupted"] += 1
+            if phash in pending and pending[phash] < newest:
+                rep["interrupted"] += 1  # a later confirmed publication proves the chain went on past it
+            elif phash in pending:
+                rep["reasons"].append("the newest entry has no local record: publish again to confirm it")
             else:
                 diverged.append(f"the log holds entry {entry['logIndex']} from this install that the local records lack")
 

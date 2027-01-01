@@ -121,6 +121,9 @@ def run_witness(action: str, key: str | None = None) -> int:
     output is the status: witnessed, unwitnessed or diverged. Only witnessed exits 0."""
     import witness
 
+    if key is not None and action != "verify":
+        sys.stderr.write("--key applies to `witness verify` only\n")
+        return 2
     if action == "status":
         sys.stdout.write("\n".join(witness.status_lines()) + "\n")
         return 0
