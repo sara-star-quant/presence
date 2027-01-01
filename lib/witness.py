@@ -679,7 +679,7 @@ def _sweep(v: dict, pem: bytes, fp: str, known: set, rep: dict, *, diverged: lis
 def _older_sample(recs: list[dict]) -> tuple[list[dict], int]:
     """The first publication and a few random older ones, so a rewrite hidden behind new publications still shows."""
     older = recs[:-VERIFY_LIMIT]
-    picks = older[:1] + random.sample(older[1:], min(SAMPLE_OLDER - 1, max(0, len(older) - 1)))
+    picks = older[:1] + random.SystemRandom().sample(older[1:], min(SAMPLE_OLDER - 1, max(0, len(older) - 1)))
     return picks, max(0, len(older) - len(picks))
 
 
